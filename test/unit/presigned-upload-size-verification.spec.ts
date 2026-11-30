@@ -227,6 +227,7 @@ function buildAttachments(actual: number | typeof UNAVAILABLE) {
     security as never,
     audit as never,
     config as never,
+    { requestForAttachment: jest.fn(async () => undefined), requestForLibraryPart: jest.fn(async () => undefined) } as never,
   );
 
   return { service, prisma, storage, access };
@@ -358,6 +359,7 @@ function buildLibrary(actual: number | typeof UNAVAILABLE) {
     settings as never,
     openEligibility() as never,
     catalogDouble() as never,
+    { requestForAttachment: jest.fn(async () => undefined), requestForLibraryPart: jest.fn(async () => undefined) } as never,
   );
 
   return { service, prisma: prismaWithTx, storage, txCreate };

@@ -19,6 +19,13 @@ export const QUEUE_NAMES = {
   push: 'push-delivery',
   maintenance: 'maintenance',
   analytics: 'analytics',
+  /**
+   * Post-upload PDF optimization (heavy 600 dpi scans -> 300 dpi). Its own
+   * queue so a long document never delays a video encode or a push, and so it
+   * can be left out of a worker with WORKER_QUEUES. Consumed only when
+   * PDF_OPTIMIZATION_ENABLED=true.
+   */
+  documentOptimization: 'document-optimization',
 } as const;
 
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];

@@ -1846,6 +1846,63 @@ model Attachment {
 }
 
 // =============================================================================
+// Document optimization (post-upload PDF re-encoding)
+// =============================================================================
+
+enum DocumentOptimizationTarget {
+  ATTACHMENT
+  LIBRARY_PART
+}
+
+enum DocumentOptimizationStatus {
+  /// Recorded; a job is (or will be re-)enqueued.
+  PENDING
+  /// A worker claimed it. A stale RUNNING row is re-enqueued by the reconciler.
+  RUNNING
+  /// The target now serves `optimizedKey`; `sourceKey` is kept for rollback.
+  OPTIMIZED
+  /// Nothing to do, or not safe to do (text/vector/colour, malformed, superseded ...).
+  SKIPPED
+  /// Retries exhausted or validation failed. The original is still served.
+  FAILED
+  /// An operator restored `sourceKey` (scripts/pdf-optimization-rollback.ts).
+  ROLLED_BACK
+}
+
+/// One optimization attempt for one uploaded document VERSION.
+///
+/// Keyed by (target, sourceKey): re-uploading a document is a new row, a retry
+/// of the same upload is the same row. The original object is never deleted or
+/// overwritten by this pipeline, so this row is also the rollback record.
+model DocumentOptimization {
+  id              String                     @id @default(cuid())
+  targetType      DocumentOptimizationTarget
+  targetId        String
+  /// The object the target pointed at when the upload was registered.
+  sourceKey       String
+  sourceSize      BigInt?
+  sourceSha256    String?
+  /// Written BEFORE the upload so a crash never leaves an unrecorded object.
+  optimizedKey    String?
+  optimizedSize   BigInt?
+  optimizedSha256 String?
+  status          DocumentOptimizationStatus @default(PENDING)
+  /// Why it was skipped or failed, for operators (never shown to students).
+  reason          String?
+  /// Detection facts (pages, dpi, decoded bytes, images replaced).
+  details         Json?
+  attempts        Int                        @default(0)
+  startedAt       DateTime?
+  finishedAt      DateTime?
+  createdAt       DateTime                   @default(now())
+  updatedAt       DateTime                   @updatedAt
+
+  @@unique([targetType, targetId, sourceKey])
+  @@index([status, updatedAt])
+  @@map("document_optimizations")
+}
+
+// =============================================================================
 // Enrollment & access
 // =============================================================================
 

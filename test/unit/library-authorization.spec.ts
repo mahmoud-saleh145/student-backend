@@ -249,6 +249,7 @@ function services(w: World) {
   const library = new LibraryService(
     prisma as never, audit as never, storage as never, settings as never,
     eligibility, { resolveAcademicStructure: jest.fn() } as never,
+    { requestForAttachment: jest.fn(async () => undefined), requestForLibraryPart: jest.fn(async () => undefined) } as never,
   );
   const purchases = new LibraryPurchaseService(prisma as never, wallet as never, audit as never, eligibility);
   const documents = new LibraryDocumentsService(

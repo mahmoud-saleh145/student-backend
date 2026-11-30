@@ -1,0 +1,6 @@
+# Exact versions verified on 2026-12-01 (binary wheels only, see Dockerfile pdfopt stage).
+pikepdf==10.18.3
+pillow==13.0.0
+# pikepdf dependencies, pinned for a reproducible image
+lxml==6.2.1
+packaging==26.4

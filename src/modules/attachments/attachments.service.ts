@@ -18,6 +18,7 @@ import { AuditService } from '../audit/audit.service';
 import { CourseAccessService } from '../courses/course-access.service';
 import { hasDocumentAccess, toAttachment } from '../courses/course.serializer';
 import { DevicesService } from '../devices/devices.service';
+import { DocumentOptimizationService } from '../document-optimization/document-optimization.service';
 import { SecurityEventService } from '../security/security-event.service';
 import {
   assertObjectKeyInNamespace,
@@ -63,6 +64,7 @@ export class AttachmentsService {
     private readonly security: SecurityEventService,
     private readonly audit: AuditService,
     config: ConfigService,
+    private readonly documentOptimization: DocumentOptimizationService,
   ) {
     this.cfg = config.getOrThrow<PlaybackConfig>('playback');
   }
@@ -352,6 +354,10 @@ export class AttachmentsService {
         isProtected,
       },
     });
+
+    // Heavy scanned PDFs are re-encoded in the background (when enabled). Not
+    // awaited and never throws: the upload is complete and served as is.
+    void this.documentOptimization.requestForAttachment(attachment);
 
     return toAttachment(attachment, true);
   }

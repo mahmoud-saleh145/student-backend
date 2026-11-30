@@ -111,6 +111,7 @@ function build(
     settings as never,
     openEligibility() as never,
     catalogDouble() as never,
+    { requestForAttachment: jest.fn(async () => undefined), requestForLibraryPart: jest.fn(async () => undefined) } as never,
   );
 
   // `updateMaterial` returns `materialForAdmin`, which re-reads. The second

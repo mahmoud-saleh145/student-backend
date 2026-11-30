@@ -497,6 +497,12 @@ export class StorageService {
     filePath: string;
     contentType: string;
     cacheControl?: string;
+    /**
+     * Refuse to replace an existing object (`If-None-Match: *`). R2 answers
+     * 412 instead of overwriting, so a key collision can never clobber a file
+     * something else already points at.
+     */
+    ifNoneMatch?: boolean;
   }): Promise<{ sizeBytes: number }> {
     this.assertConfigured();
 
@@ -511,6 +517,7 @@ export class StorageService {
         ContentType: params.contentType,
         CacheControl: params.cacheControl ?? 'private, max-age=31536000, immutable',
         Metadata: { originalName: basename(params.filePath) },
+        ...(params.ifNoneMatch ? { IfNoneMatch: '*' } : {}),
       }),
     );
 

@@ -52,6 +52,9 @@ services:
       RUN_WORKERS: 'true'
       # Inside the container; the host side is the bind mount below.
       TRANSCODE_WORK_DIR: /tmp/edu-transcode
+      # PDF optimization scratch (only used when PDF_OPTIMIZATION_ENABLED=true
+      # in .env.worker): on the same bind mount, so it never grows the vhdx.
+      PDF_OPTIMIZATION_SCRATCH_DIR: /tmp/edu-transcode/pdf-optimization
     volumes:
       # Host folder : container folder. The host side MUST be on the drive you
       # measured in the preflight; the script checks the mapping from inside.

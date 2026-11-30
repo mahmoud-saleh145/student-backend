@@ -294,6 +294,31 @@ export class EnvironmentVariables {
    */
   @IsOptional() @IsString() LIBRARY_STOREFRONT_ENABLED?: string;
 
+  // --- Post-upload PDF optimization ------------------------------------------
+  /**
+   * Optional string, fail-closed like the storefront switch: only `true`
+   * enables it (document-optimization.constants.ts). Anything else is OFF,
+   * never a boot failure. The tunables below are parsed with safe defaults in
+   * the same file (an unparsable value falls back to the default), so they are
+   * declared as optional strings too. Read from process.env directly because
+   * the queue consumer is configured at module load, like RUN_WORKERS.
+   */
+  @IsOptional() @IsString() PDF_OPTIMIZATION_ENABLED?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_CONCURRENCY?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_STEP_TIMEOUT_SECONDS?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_MAX_BYTES?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_MAX_PAGES?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_MAX_RSS_MB?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_VALIDATOR_HEAP_MB?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_ATTEMPTS?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_PENDING_REQUEUE_MINUTES?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_RUNNING_STALE_MINUTES?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_RECONCILE_MINUTES?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_SCRATCH_DIR?: string;
+  /** Set by the Docker image (/opt/pdfopt venv and /app/tools/pdf-optimizer). */
+  @IsOptional() @IsString() PDF_OPTIMIZER_PYTHON?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZER_DIR?: string;
+
   // --- Media edge -------------------------------------------------------------
   /** Shared with the media Worker, as a Worker secret. Never in Git. */
   @ValidateIf((env: EnvironmentVariables) => Boolean(env.EDGE_LIVENESS_SECRET))

@@ -142,6 +142,7 @@ function buildAttachments(options: AttachOptions = {}) {
     security as never,
     audit as never,
     config as never,
+    { requestForAttachment: jest.fn(async () => undefined), requestForLibraryPart: jest.fn(async () => undefined) } as never,
   );
 
   return { service, prisma, access, assertSectionAccessible, audit };
@@ -386,6 +387,7 @@ function buildLibrary(opts: {
     settings as never,
     openEligibility() as never,
     catalogDouble() as never,
+    { requestForAttachment: jest.fn(async () => undefined), requestForLibraryPart: jest.fn(async () => undefined) } as never,
   );
 
   return { service, settings, storage };
