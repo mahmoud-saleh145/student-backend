@@ -4,12 +4,16 @@ import { ConfigService } from '@nestjs/config';
 
 import type { RedisConfig } from '../config/configuration';
 import { CodesModule } from '../modules/codes/codes.module';
+import { isPdfOptimizationEnabled } from '../modules/document-optimization/document-optimization.constants';
+import { DocumentOptimizationModule } from '../modules/document-optimization/document-optimization.module';
+import { DocumentOptimizationReconciler } from '../modules/document-optimization/document-optimization.reconciler';
 import { EnrollmentsModule } from '../modules/enrollments/enrollments.module';
 import { NotificationsModule } from '../modules/notifications/notifications.module';
 import { PlaybackModule } from '../modules/playback/playback.module';
 import { VideosModule } from '../modules/videos/videos.module';
 
 import { AnalyticsProcessor } from './processors/analytics.processor';
+import { DocumentOptimizationProcessor } from './processors/document-optimization.processor';
 import { HlsTranscoder } from './processors/hls-transcoder';
 import { MaintenanceProcessor } from './processors/maintenance.processor';
 import { MobileEncodeScheduler } from './processors/mobile-encode-scheduler';
@@ -39,6 +43,7 @@ const PROCESSOR_BY_QUEUE: Record<QueueName, Type<unknown>> = {
   [QUEUE_NAMES.push]: PushProcessor,
   [QUEUE_NAMES.maintenance]: MaintenanceProcessor,
   [QUEUE_NAMES.analytics]: AnalyticsProcessor,
+  [QUEUE_NAMES.documentOptimization]: DocumentOptimizationProcessor,
 };
 
 /**
@@ -50,12 +55,26 @@ const PROCESSOR_BY_QUEUE: Record<QueueName, Type<unknown>> = {
  * sensitive queues stay on a small always-on one. An unknown name is a boot
  * error rather than a silently idle worker.
  */
-export function selectProcessors(spec: string | undefined): Type<unknown>[] {
+export function selectProcessors(
+  spec: string | undefined,
+  pdfOptimizationEnabled = isPdfOptimizationEnabled(),
+): Type<unknown>[] {
   const names = (spec ?? '')
     .split(',')
     .map((n) => n.trim())
-    .filter(Boolean);
-  if (names.length === 0) return Object.values(PROCESSOR_BY_QUEUE);
+    .filter(Boolean)
+    // PDF optimization is opt-in: with the switch off its consumer is not
+    // registered at all, so it adds no Redis polling, even when named here.
+    .filter((n) => pdfOptimizationEnabled || n !== QUEUE_NAMES.documentOptimization);
+  // Only naming the (disabled) document queue gives an idle worker; an empty
+  // or separator-only value still means every queue, as before.
+  const named = (spec ?? '').split(',').some((n) => n.trim() !== '');
+  if (names.length === 0 && named) return [];
+  if (names.length === 0) {
+    return Object.entries(PROCESSOR_BY_QUEUE)
+      .filter(([queue]) => pdfOptimizationEnabled || queue !== QUEUE_NAMES.documentOptimization)
+      .map(([, processor]) => processor);
+  }
   return names.map((name) => {
     const processor = PROCESSOR_BY_QUEUE[name as QueueName];
     if (!processor) {
@@ -110,7 +129,9 @@ if (!runWorkers && process.env.NODE_ENV !== 'test') {
       { name: QUEUE_NAMES.push },
       { name: QUEUE_NAMES.maintenance },
       { name: QUEUE_NAMES.analytics },
+      // document-optimization is registered by DocumentOptimizationModule (imported below).
     ),
+    DocumentOptimizationModule,
     VideosModule,
     NotificationsModule,
     EnrollmentsModule,
@@ -126,6 +147,10 @@ if (!runWorkers && process.env.NODE_ENV !== 'test') {
     MobileEncodeScheduler,
     // The worker probes database reachability on its own (heartbeat `db`).
     ...(runWorkers ? [...selectProcessors(process.env.WORKER_QUEUES), DatabaseHealthMonitor, WorkerHeartbeat, BootRecovery] : []),
+    // The lost-job sweep runs only where the PDF optimization consumer runs.
+    ...(runWorkers && selectProcessors(process.env.WORKER_QUEUES).includes(DocumentOptimizationProcessor)
+      ? [DocumentOptimizationReconciler]
+      : []),
   ],
   exports: [BullModule],
 })

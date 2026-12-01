@@ -87,6 +87,7 @@ function build(scope: Scope) {
     security as never,
     audit as never,
     config as never,
+    { requestForAttachment: jest.fn(async () => undefined), requestForLibraryPart: jest.fn(async () => undefined) } as never,
   );
 
   return { service, storage, access };

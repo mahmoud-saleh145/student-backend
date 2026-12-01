@@ -18,6 +18,7 @@ import {
   checkYearInLadder,
 } from '../catalog/academic-placement';
 import { CatalogService } from '../catalog/catalog.service';
+import { DocumentOptimizationService } from '../document-optimization/document-optimization.service';
 import {
   assertObjectKeyInNamespace,
   MAX_DOCUMENT_BYTES,
@@ -199,6 +200,7 @@ export class LibraryService {
     private readonly settings: PlatformSettingsService,
     private readonly eligibility: LibraryEligibilityService,
     private readonly catalog: CatalogService,
+    private readonly documentOptimization: DocumentOptimizationService,
   ) {}
 
   /**
@@ -1504,6 +1506,9 @@ export class LibraryService {
       after: { materialId, title: part.title, price: Number(part.price) },
     });
 
+    // Background re-encoding of heavy scans (when enabled); never blocks or fails this call.
+    void this.documentOptimization.requestForLibraryPart(part);
+
     return this.materialForAdmin(materialId);
   }
 
@@ -1566,7 +1571,12 @@ export class LibraryService {
       }
     }
 
-    await this.prisma.libraryPart.update({ where: { id: partId }, data: patch });
+    const updated = await this.prisma.libraryPart.update({ where: { id: partId }, data: patch });
+    if (input.objectKey && input.objectKey !== part.objectKey) {
+      // A new document version: optimize it too. Any job still working on the
+      // previous version finds the key changed and stands down.
+      void this.documentOptimization.requestForLibraryPart(updated);
+    }
 
     await this.audit.record({
       actorId: actor.id,

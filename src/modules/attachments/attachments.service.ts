@@ -18,6 +18,7 @@ import { AuditService } from '../audit/audit.service';
 import { CourseAccessService } from '../courses/course-access.service';
 import { hasDocumentAccess, toAttachment } from '../courses/course.serializer';
 import { DevicesService } from '../devices/devices.service';
+import { DocumentOptimizationService } from '../document-optimization/document-optimization.service';
 import { SecurityEventService } from '../security/security-event.service';
 import {
   assertObjectKeyInNamespace,
@@ -63,6 +64,7 @@ export class AttachmentsService {
     private readonly security: SecurityEventService,
     private readonly audit: AuditService,
     config: ConfigService,
+    private readonly documentOptimization: DocumentOptimizationService,
   ) {
     this.cfg = config.getOrThrow<PlaybackConfig>('playback');
   }
@@ -353,6 +355,10 @@ export class AttachmentsService {
       },
     });
 
+    // Heavy scanned PDFs are re-encoded in the background (when enabled). Not
+    // awaited and never throws: the upload is complete and served as is.
+    void this.documentOptimization.requestForAttachment(attachment);
+
     return toAttachment(attachment, true);
   }
 
@@ -428,25 +434,29 @@ export class AttachmentsService {
       'content',
     );
 
-    await this.prisma.attachment.update({
+    const deleted = await this.prisma.attachment.update({
       where: { id: attachmentId },
       data: { deletedAt: new Date() },
     });
+    // The key the row held AT deletion, not the one read above: background PDF
+    // optimization may have switched it in between, and deleting the earlier
+    // key would remove the retained original and orphan the served copy.
+    const objectKey = deleted?.objectKey ?? attachment.objectKey;
 
     // Course materials are always issued into the uploads bucket, and create now
     // refuses an off-namespace key, so the bucket is a fact rather than a guess.
     // Guessing it from the key is what previously let "delete this material"
     // reach into the media bucket and remove an HLS rendition instead.
     await this.storage
-      .deleteObject('uploads', attachment.objectKey)
+      .deleteObject('uploads', objectKey)
       .catch(() => undefined);
     // Materials uploaded since the bucket fix (see attachment-storage-bucket
     // spec) live in MEDIA, which is where every reader looks; deleting only
     // from uploads left their bytes behind forever. Scoped to the attachments
     // namespace, so this can never reach an HLS rendition or a thumbnail.
-    if (attachment.objectKey.startsWith('attachments/')) {
+    if (objectKey.startsWith('attachments/')) {
       await this.storage
-        .deleteObject('media', attachment.objectKey)
+        .deleteObject('media', objectKey)
         .catch(() => undefined);
     }
 

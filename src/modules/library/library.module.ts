@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 
 import { CatalogModule } from '../catalog/catalog.module';
 import { DevicesModule } from '../devices/devices.module';
+import { DocumentOptimizationModule } from '../document-optimization/document-optimization.module';
 import { WalletModule } from '../wallet/wallet.module';
 
 import { LibraryDocumentsService } from './library-documents.service';
@@ -25,7 +26,7 @@ import { LibraryService } from './library.service';
 @Module({
   // `CatalogModule` resolves which year/level ladder governs a faculty or
   // department, for audience validation. It imports nothing, so no cycle.
-  imports: [WalletModule, DevicesModule, CatalogModule],
+  imports: [WalletModule, DevicesModule, CatalogModule, DocumentOptimizationModule],
   controllers: [LibraryController, LibraryAdminController],
   providers: [
     LibraryService,
