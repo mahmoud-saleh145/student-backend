@@ -66,7 +66,8 @@ async function main(): Promise<void> {
       }
       const done = await prisma.$transaction(async (tx) => {
         const data = { objectKey: row.sourceKey, ...(row.sourceSize !== null ? { sizeBytes: row.sourceSize } : {}) };
-        const whereTarget = { id: row.targetId, objectKey: row.optimizedKey as string };
+        // Never repoint a deleted document (its delete may have removed the original).
+        const whereTarget = { id: row.targetId, objectKey: row.optimizedKey as string, deletedAt: null };
         const switched =
           row.targetType === DocumentOptimizationTarget.ATTACHMENT
             ? await tx.attachment.updateMany({ where: whereTarget, data })

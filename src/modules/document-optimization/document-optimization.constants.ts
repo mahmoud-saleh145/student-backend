@@ -29,6 +29,8 @@ export const DOCUMENT_OPTIMIZATION_JOBS = {
 export interface DocumentOptimizationJobData {
   /** `document_optimizations.id`; everything else is read from the row. */
   optimizationId: string;
+  /** Set while the job waits for video work to finish (epoch ms of the first wait). */
+  waitingForVideoSince?: number;
 }
 
 /**
@@ -57,18 +59,41 @@ const positive = (value: string | undefined, fallback: number): number => {
 
 /** Tunables, all overridable per deployment. Defaults sized for the laptop worker. */
 export const pdfOptimizationSettings = (env: NodeJS.ProcessEnv = process.env) => ({
-  /** Jobs processed at once by one worker. CPU-bound; more than 2 starves the video encode. */
-  concurrency: Math.min(2, Math.floor(positive(env.PDF_OPTIMIZATION_CONCURRENCY, 1))),
+  /**
+   * Jobs processed at once by one worker. Fixed at ONE: the worker shares the
+   * machine with video encoding, and documents are never urgent.
+   */
+  concurrency: 1,
   /** Wall-clock budget for one optimizer/validator step; the child is killed after it. */
   stepTimeoutMs: positive(env.PDF_OPTIMIZATION_STEP_TIMEOUT_SECONDS, 900) * 1000,
   /** Documents larger than this are left alone (matches MAX_DOCUMENT_BYTES). */
   maxBytes: positive(env.PDF_OPTIMIZATION_MAX_BYTES, 200 * 1024 * 1024),
   /** Documents with more pages than this are left alone. */
   maxPages: positive(env.PDF_OPTIMIZATION_MAX_PAGES, 1500),
-  /** Address-space cap for the Python optimizer (POSIX RLIMIT_AS). */
-  maxRssBytes: positive(env.PDF_OPTIMIZATION_MAX_RSS_MB, 1536) * 1024 * 1024,
-  /** Heap cap for the pdf.js validator. */
-  validatorHeapMb: positive(env.PDF_OPTIMIZATION_VALIDATOR_HEAP_MB, 1024),
+  /**
+   * Address-space cap for the Python optimizer (POSIX RLIMIT_AS). Measured peak
+   * on a 600 dpi A4 page: 142 MB RSS; the largest image allowed (200 Mpx)
+   * needs ~450 MB. Over the cap the file is refused, never half-written.
+   */
+  maxRssBytes: positive(env.PDF_OPTIMIZATION_MAX_RSS_MB, 1024) * 1024 * 1024,
+  /** Heap cap for the pdf.js validator (the whole pipeline passed in a 512 MB container). */
+  validatorHeapMb: positive(env.PDF_OPTIMIZATION_VALIDATOR_HEAP_MB, 512),
+  /**
+   * Whole-process RSS cap for the validator (file buffers and decoded images
+   * live outside the V8 heap). Over it, the document is left as uploaded.
+   */
+  validatorMaxRssMb: positive(env.PDF_OPTIMIZATION_VALIDATOR_MAX_RSS_MB, 768),
+  /**
+   * Video first: while any video or mobile-HLS job is active, a document job
+   * waits this long and checks again, without starting.
+   */
+  videoYieldMs: positive(env.PDF_OPTIMIZATION_VIDEO_YIELD_SECONDS, 300) * 1000,
+  /**
+   * After waiting this long in total, a document runs even during an encode
+   * (still at the lowest CPU/IO priority), so a permanent video backlog cannot
+   * starve documents forever.
+   */
+  maxVideoYieldMs: positive(env.PDF_OPTIMIZATION_MAX_VIDEO_YIELD_HOURS, 12) * 3600_000,
   /** Python interpreter with pikepdf + Pillow (the Docker image provides /opt/pdfopt). */
   python: env.PDF_OPTIMIZER_PYTHON || 'python3',
   /** Directory holding pdf_optimizer.py and validate.mjs. */

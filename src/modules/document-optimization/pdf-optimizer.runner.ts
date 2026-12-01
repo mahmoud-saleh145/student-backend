@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, stat, statfs } from 'node:fs/promises';
@@ -33,6 +33,8 @@ interface ChildResult {
   json: Record<string, unknown> | null;
   stderr: string;
   timedOut: boolean;
+  /** stdout/stderr exceeded the cap and the child was killed. */
+  overflow: boolean;
 }
 
 /**
@@ -127,6 +129,9 @@ export class PdfOptimizerRunner {
     const opt = await this.child(this.settings.python, ['-I', this.toolPath('pdf_optimizer.py'), 'optimize', src, out, work]);
     if (opt.timedOut) throw new OptimizerTransientError(`optimizer timed out after ${this.settings.stepTimeoutMs} ms`);
     if (opt.code === 3 && opt.json) return { decision: 'refused', reason: String(opt.json.reason), sourceSha256, sourceSize };
+    // Exit 1 is an uncaught error on THIS document (a lazily parsed bad object,
+    // a warning flood past the output cap): deterministic, so not retried.
+    if (opt.code === 1 || opt.overflow) return { decision: 'refused', reason: `optimizer could not process the file: ${opt.stderr.trim().split('\n').pop()?.slice(0, 300) ?? 'unknown error'}`, sourceSha256, sourceSize };
     if (opt.code !== 0 || !opt.json) throw new OptimizerTransientError(`optimizer exited ${opt.code}: ${opt.stderr.slice(-400)}`);
     const details = { ...opt.json, optimizeMs: Date.now() - started };
     if (opt.json.decision !== 'optimized') {
@@ -140,6 +145,9 @@ export class PdfOptimizerRunner {
     }
     const val = await this.child(process.execPath, [`--max-old-space-size=${this.settings.validatorHeapMb}`, this.toolPath('validate.mjs'), src, out, work]);
     if (val.timedOut) throw new OptimizerTransientError('pdf.js validation timed out');
+    if (val.code === 3 && val.json?.memoryLimit) {
+      return { decision: 'skip', reason: 'too large to validate within the memory limit', sourceSha256, sourceSize, details };
+    }
     if (val.code !== 0 || !val.json?.ok) {
       return { decision: 'invalid', reason: `pdf.js: ${JSON.stringify(val.json?.problems ?? val.stderr.slice(-300))}`, sourceSha256, sourceSize, details };
     }
@@ -167,15 +175,22 @@ export class PdfOptimizerRunner {
       PDF_OPT_MAX_BYTES: String(this.settings.maxBytes),
       PDF_OPT_MAX_PAGES: String(this.settings.maxPages),
       PDF_OPT_MAX_RSS_BYTES: String(this.settings.maxRssBytes),
+      PDF_OPT_VALIDATOR_MAX_RSS_MB: String(this.settings.validatorMaxRssMb),
     };
+    // Lowest CPU and I/O priority: a video encode on the same machine always
+    // wins the scheduler. `nice`/`ionice` exec the real program (same pid), so
+    // the timeout's SIGKILL still reaches it.
+    const prefix = lowPriorityPrefix();
+    const [program, argv] = prefix.length ? [prefix[0], [...prefix.slice(1), cmd, ...args]] : [cmd, args];
     return new Promise((resolveChild) => {
       execFile(
-        cmd,
-        args,
+        program,
+        argv,
         { env, timeout: this.settings.stepTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, windowsHide: true },
         (error, stdout, stderr) => {
           const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? ((error as { code: number }).code) : null) : 0;
-          const timedOut = !!error && ((error as { killed?: boolean }).killed === true || (error as { signal?: string }).signal === 'SIGKILL');
+          const overflow = (error as { code?: unknown } | null)?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          const timedOut = !overflow && !!error && ((error as { killed?: boolean }).killed === true || (error as { signal?: string }).signal === 'SIGKILL');
           const last = String(stdout).trim().split('\n').pop() ?? '';
           let json: Record<string, unknown> | null = null;
           try {
@@ -183,11 +198,35 @@ export class PdfOptimizerRunner {
           } catch {
             json = null;
           }
-          resolveChild({ code, json, stderr: String(stderr), timedOut });
+          resolveChild({ code, json, stderr: String(stderr), timedOut, overflow });
         },
       );
     });
   }
+}
+
+let cachedPrefix: string[] | undefined;
+
+/**
+ * `ionice -c 3 nice -n 19` where available (Linux, the worker image), nothing
+ * elsewhere. Probed once; a missing tool is simply not used.
+ */
+export function lowPriorityPrefix(): string[] {
+  if (cachedPrefix) return cachedPrefix;
+  const works = (cmd: string, args: string[]) => {
+    try {
+      return spawnSync(cmd, args, { stdio: 'ignore', timeout: 5000 }).status === 0;
+    } catch {
+      return false;
+    }
+  };
+  const prefix: string[] = [];
+  if (process.platform !== 'win32') {
+    if (works('ionice', ['-c', '3', 'true'])) prefix.push('ionice', '-c', '3');
+    if (works('nice', ['-n', '19', 'true'])) prefix.push('nice', '-n', '19');
+  }
+  cachedPrefix = prefix;
+  return prefix;
 }
 
 export function sha256File(path: string): Promise<string> {

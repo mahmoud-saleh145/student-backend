@@ -304,12 +304,14 @@ export class EnvironmentVariables {
    * the queue consumer is configured at module load, like RUN_WORKERS.
    */
   @IsOptional() @IsString() PDF_OPTIMIZATION_ENABLED?: string;
-  @IsOptional() @IsString() PDF_OPTIMIZATION_CONCURRENCY?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_VIDEO_YIELD_SECONDS?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_MAX_VIDEO_YIELD_HOURS?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_STEP_TIMEOUT_SECONDS?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_MAX_BYTES?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_MAX_PAGES?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_MAX_RSS_MB?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_VALIDATOR_HEAP_MB?: string;
+  @IsOptional() @IsString() PDF_OPTIMIZATION_VALIDATOR_MAX_RSS_MB?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_ATTEMPTS?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_PENDING_REQUEUE_MINUTES?: string;
   @IsOptional() @IsString() PDF_OPTIMIZATION_RUNNING_STALE_MINUTES?: string;

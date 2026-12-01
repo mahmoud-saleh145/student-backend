@@ -15,6 +15,18 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
+// Memory guard. The V8 heap cap (--max-old-space-size) does not cover the file
+// buffers or pdf.js's decoded images, so total RSS is watched as well: over
+// the limit the validator stops with exit 3 and the document is left as
+// uploaded (never published unvalidated).
+const MAX_RSS = Number(process.env.PDF_OPT_VALIDATOR_MAX_RSS_MB || 768) * 1024 * 1024;
+setInterval(() => {
+  if (process.memoryUsage().rss > MAX_RSS) {
+    console.log(JSON.stringify({ ok: false, problems: [`validator memory over ${MAX_RSS / 1048576} MB`], memoryLimit: true }));
+    process.exit(3);
+  }
+}, 100).unref();
+
 const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
 const [origPath, newPath, workdir] = process.argv.slice(2);
 const replaced = JSON.parse(fs.readFileSync(path.join(workdir, 'replaced.json'), 'utf8'));

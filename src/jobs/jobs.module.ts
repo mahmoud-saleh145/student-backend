@@ -66,7 +66,10 @@ export function selectProcessors(
     // PDF optimization is opt-in: with the switch off its consumer is not
     // registered at all, so it adds no Redis polling, even when named here.
     .filter((n) => pdfOptimizationEnabled || n !== QUEUE_NAMES.documentOptimization);
-  if (names.length === 0 && (spec ?? '').trim() !== '') return [];
+  // Only naming the (disabled) document queue gives an idle worker; an empty
+  // or separator-only value still means every queue, as before.
+  const named = (spec ?? '').split(',').some((n) => n.trim() !== '');
+  if (names.length === 0 && named) return [];
   if (names.length === 0) {
     return Object.entries(PROCESSOR_BY_QUEUE)
       .filter(([queue]) => pdfOptimizationEnabled || queue !== QUEUE_NAMES.documentOptimization)
@@ -126,7 +129,7 @@ if (!runWorkers && process.env.NODE_ENV !== 'test') {
       { name: QUEUE_NAMES.push },
       { name: QUEUE_NAMES.maintenance },
       { name: QUEUE_NAMES.analytics },
-      { name: QUEUE_NAMES.documentOptimization },
+      // document-optimization is registered by DocumentOptimizationModule (imported below).
     ),
     DocumentOptimizationModule,
     VideosModule,

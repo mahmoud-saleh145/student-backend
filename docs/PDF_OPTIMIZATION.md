@@ -37,16 +37,37 @@ dashboard upload ─► R2 (original)            API (Render)                 Wo
 - **The upload is never blocked.** Registration writes the row and enqueues
   without waiting (`void`). Every error is caught and logged, and the queue call
   has a 5 s bound. The response does not depend on any of it.
-- **Isolated queue.** `document-optimization` has its own BullMQ consumer
-  (concurrency 1, max 2) with the background polling profile. Video, mobile-HLS
-  and DRM queues are untouched. With the switch off, the consumer is not
-  registered at all, so it adds no Redis polling.
-- **Isolated processes.** The optimizer runs as child processes with a
-  wall-clock timeout (SIGKILL), a Python address-space cap (Linux
-  `RLIMIT_AS`, 1.5 GB), a Node heap cap for the validator (1 GB), and a minimal
-  environment with no secrets. Each job works in its own scratch directory,
-  which is removed afterwards. A sweep also removes directories left by a
-  killed worker.
+- **Isolated queue.** `document-optimization` has its own BullMQ consumer with
+  the background polling profile.
+  - Concurrency is **fixed at one** and is not configurable.
+  - It is a separate queue with its own consumer, so it can never take a
+    video or mobile-HLS slot. Their consumers, concurrency and
+    `MOBILE_ENCODE_SLOTS` are unchanged.
+  - With the switch off, the consumer is not registered at all, so it adds no
+    Redis polling.
+- **Video first.**
+  - **Waiting:** before starting, a document job checks the `video-processing`
+    and `mobile-video-processing` queues. While either has an active job, it
+    waits 5 minutes and checks again. Waiting consumes no attempt and does not
+    start any work.
+  - **Bound on waiting:** after 12 hours of waiting it runs anyway, so a
+    permanent video backlog cannot starve documents.
+  - **Low priority:** every optimizer and validator process runs at the lowest
+    CPU and I/O priority (`ionice -c 3 nice -n 19`). An encode that starts while
+    a document is mid-job still wins the CPU.
+- **Isolated processes.** The optimizer runs as child processes, each in its own scratch directory (removed afterwards). Limits:
+  - a wall-clock timeout, enforced with SIGKILL;
+  - a Python address-space cap (Linux `RLIMIT_AS`, 1 GB);
+  - a validator heap cap (512 MB) **and** a whole-process RSS watchdog (768 MB). Over it, the file is left as uploaded;
+  - a minimal environment with no secrets.
+
+  A sweep also removes scratch directories left by a killed worker.
+- **Crash-safe claim.** Each run claims the row by advancing `attempts`, which
+  acts as a fencing token. Every later write by that run, including activation,
+  is conditional on still holding the claim. A stalled duplicate run that wakes
+  up after BullMQ re-delivered the job therefore cannot overwrite or delete the
+  newer run's work. After 6 starts without finishing (for example, repeated
+  OOM kills), the row becomes `FAILED`. It is not retried forever.
 - **No new paid infrastructure.** It uses the same image, the same laptop
   worker, the same Upstash Redis and Neon Postgres, and R2. The cost is one
   extra BullMQ consumer, polling only while enabled.
@@ -152,6 +173,50 @@ To stop the feature, set `PDF_OPTIMIZATION_ENABLED` to anything but `true` and
 restart the API and the worker. Documents already optimized stay optimized
 until they are rolled back.
 
+## Retention of originals (no automatic deletion)
+
+The pipeline never deletes an uploaded original. The lifecycle afterwards:
+
+| Later event | Original | Optimized copy |
+|---|---|---|
+| Nothing (document live) | Kept as the rollback copy | Served |
+| Rolled back | Served again | Kept (unreferenced) |
+| Attachment deleted (`DELETE /attachments/:id`) | **Kept** (unreferenced) | Deleted by the existing delete flow, which removes the key the row holds at deletion |
+| Attachment re-uploaded / library document replaced | Kept (unreferenced) | Kept (unreferenced). The existing replace flows delete nothing |
+| Library part deleted | Kept | Kept. `removePart` deletes no objects today |
+
+Every original and every optimized copy is recorded in `document_optimizations`
+(`sourceKey`/`sourceSize`, `optimizedKey`/`optimizedSize`), so each one stays
+identifiable after the document moves on.
+
+`scripts/pdf-optimization-retention-audit.ts` is read-only (SELECT and HEAD).
+It classifies every recorded object as one of the following and sums its bytes:
+- `original-rollback-copy`
+- `original-live`
+- `original-orphan-replaced`
+- `original-orphan-deleted`
+- `optimized-live`
+- `optimized-orphan`
+
+The 60 PDFs optimized by hand on 2026-11-30/12-01 predate this table. They are
+recorded in the release folder's `manifest.jsonl`, not here.
+
+**Future cleanup strategy.** None of this is implemented, and each step needs
+owner approval:
+1. **Candidates** are only `*-orphan-*` objects whose row finished more than a
+   retention window ago. Suggested: 90 days, longer than any refund or dispute
+   window and any reason to roll back.
+2. **Re-verify** each candidate immediately before deleting it: no attachment or
+   library part, live or soft-deleted, has that `objectKey`, and no other
+   `document_optimizations` row lists it as a live key.
+3. **Snapshot** first: export the candidate list (key, size, SHA-256 from the
+   row). Optionally copy the objects to a cold "trash" prefix with a lifecycle
+   rule rather than deleting them outright.
+4. **Delete in small batches** with a dry run first, and record what was removed
+   on the row (for example, a new `sourceDeletedAt` column).
+5. **Never** delete `original-rollback-copy` objects while the optimized copy is
+   live. They are the only way back.
+
 ## Resource impact (measured 2026-12-01)
 
 The run used the built image as the `app` user, in a container limited to
@@ -169,8 +234,22 @@ The run used the built image as the `app` user, in a container limited to
 - **RAM:**
   - Python peak RSS is 142 MB.
   - The whole pipeline passed inside a 512 MB container.
-  - Defaults leave headroom: a 1.5 GB Python address-space cap and a 1 GB validator heap cap.
+  - Defaults leave headroom: a 1 GB Python address-space cap, a 512 MB validator heap cap, and a 768 MB validator RSS watchdog.
   - Only one page's image is decoded at a time in each process.
+- **Contention with video encoding.** Measured on the production laptop in one container with the worker's limits: 8 CPUs, 4 GB, `TRANSCODE_THREADS=6`. The encode was the production mobile ladder (720p then 480p, libx264 veryfast) of a 2-minute 1080p source, while a 17-page heavy PDF was optimized and validated in a loop beside it.
+
+  | Run | Encode alone | Encode with document jobs at lowest priority | Encode with document jobs at normal priority |
+  |---|---|---|---|
+  | Pair 1 | 74–92 s | 99 s | 136 s |
+  | Pair 2 | 42.3 s | 39.8 s | — |
+  | Pair 3 | 35.6 s | 39.0 s | — |
+
+  - **Noise:** the laptop varies ±20% between identical solo runs.
+  - **At lowest priority:** the effect on the encode is within that noise (−6% to +10% in the clean pairs).
+  - **At normal priority:** the encode slowed by about 50–80%. That is why `ionice`/`nice` are not optional.
+  - **Memory:** the container peaked at 653–711 MB with both running.
+  - **Scratch disk:** 18 MB per document.
+  - **In production the overlap is rarer still:** a document job never *starts* while a video job is active, so overlap happens only when an encode starts during a running document job, which is at most about a minute.
 - **Disk:** source plus output plus one 1 MB bitmap per replaced page, in the job's scratch directory. On the laptop worker that directory is on the existing `C:\edu-transcode` bind mount.
 - **Redis:**
   - Off: zero.
@@ -186,6 +265,10 @@ The run used the built image as the `app` user, in a container limited to
 
 ## Deployment checklist (needs owner approval)
 
+0. The worker image must be built from the same commit as the API. The laptop
+   worker previously ran `db04fc8` plus a one-off "isolated retry" patch (labelled
+   `87cb683ceb11`). That patch is not in `main`; its only job finished on
+   2026-11-26. Building from `main` drops it, which is expected.
 1. Deploy the migration `20261201120000_document_optimizations`. It is additive.
 2. Build and deploy the image. The API on Render and the laptop worker use the same image.
 3. Leave the feature OFF and confirm nothing changed.

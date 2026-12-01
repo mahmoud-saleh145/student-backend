@@ -16,7 +16,7 @@ process.env.PDF_OPTIMIZATION_ENABLED = 'true';
 import { DocumentOptimizationStatus, PrismaClient, UserRole } from '@prisma/client';
 import { Queue, Worker } from 'bullmq';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -84,10 +84,11 @@ maybe('PDF optimization pipeline (real DB, real queue, real optimizer)', () => {
   async function drain(n = 1) {
     const runner = new PdfOptimizerRunner(storage as never);
     runner.settings = { ...pdfOptimizationSettings({}), python: PYTHON as string, toolDir: TOOLS, scratchDir: join(bucketDir, '..', 'scratch') };
-    const processor = new DocumentOptimizationProcessor(prisma as never, storage as never, runner);
+    const idle = { getActiveCount: async () => 0 } as never; // video-first yield is unit-tested
+    const processor = new DocumentOptimizationProcessor(prisma as never, storage as never, runner, idle, idle);
     let settled = 0;
     await new Promise<void>((done, fail) => {
-      const worker = new Worker(QUEUE_NAMES.documentOptimization, (job) => processor.process(job), {
+      const worker = new Worker(QUEUE_NAMES.documentOptimization, (job, token) => processor.process(job, token), {
         connection: connection(),
         prefix: `${REDIS_PREFIX}:bull`,
         concurrency: 1,
@@ -254,5 +255,24 @@ maybe('PDF optimization pipeline (real DB, real queue, real optimizer)', () => {
     expect(after.sizeBytes).toBe(a.sizeBytes);
     expect((await prisma.documentOptimization.findFirstOrThrow()).status).toBe('ROLLED_BACK');
     expect(readdirSync(join(bucketDir, 'attachments', courseId))).toHaveLength(2); // nothing deleted
+  });
+  it('retention audit classifies retained originals and optimized copies, read-only', async () => {
+    const a = await attachment(`attachments/${courseId}/orig.pdf`, 'scan600-ink.pdf');
+    await service.requestForAttachment(a);
+    await drain();
+    const audit = () => {
+      const out = join(bucketDir, '..', `audit-${Date.now()}.json`);
+      execFileSync(process.execPath, [require.resolve('ts-node/dist/bin'), '-r', 'tsconfig-paths/register', 'scripts/pdf-optimization-retention-audit.ts', '--no-head', '--json', out], {
+        cwd: resolve(__dirname, '../..'),
+        env: process.env,
+        stdio: 'pipe',
+      });
+      return (JSON.parse(readFileSync(out, 'utf8')) as { items: { category: string }[] }).items.map((i) => i.category).sort();
+    };
+    expect(audit()).toEqual(['optimized-live', 'original-rollback-copy']);
+    // A teacher deletes the document later: the original stays, now identifiable as an orphan.
+    await prisma.attachment.update({ where: { id: a.id }, data: { deletedAt: new Date() } });
+    expect(audit()).toEqual(['optimized-orphan', 'original-orphan-deleted']);
+    expect(existsSync(storage.path(a.objectKey))).toBe(true);
   });
 });

@@ -184,7 +184,10 @@ def analyze(pdf):
             count(obj)
     count(pdf.trailer)
 
-    pages, candidates = [], []
+    # Pass 1: every draw on every page, so an image drawn on several pages
+    # (e.g. pages sharing one /Resources dictionary) is counted across the
+    # whole document, not per page.
+    page_draws, drawn = [], {}
     for n, page in enumerate(pdf.pages, start=1):
         res = page.obj.get('/Resources') or pikepdf.Dictionary()
         xo = res.get('/XObject') or pikepdf.Dictionary()
@@ -192,10 +195,15 @@ def analyze(pdf):
             draws = _draws(page)
         except Exception as exc:
             raise Refused(f'page {n}: content stream unreadable ({str(exc)[:120]})')
-        per = {'page': n, 'images': [], 'forms': 0, 'heavyBytes': 0}
-        used = {}
+        page_draws.append((n, xo, draws))
         for name, _ in draws:
-            used[name] = used.get(name, 0) + 1
+            x = xo.get(name)
+            if isinstance(x, pikepdf.Stream) and x.is_indirect:
+                drawn[x.objgen] = drawn.get(x.objgen, 0) + 1
+
+    pages, candidates = [], []
+    for n, xo, draws in page_draws:
+        per = {'page': n, 'images': [], 'forms': 0, 'heavyBytes': 0}
         for name, ctm in draws:
             x = xo.get(name)
             if x is None:
@@ -207,7 +215,8 @@ def analyze(pdf):
                 continue
             info = _image_info(x, ctm)
             per['heavyBytes'] += info['decodedRgbaBytes']
-            reason = _ineligible_reason(x, info, used[name] if refs.get(x.objgen, 0) == 1 else 99)
+            uses = drawn.get(x.objgen, 0) if x.is_indirect and refs.get(x.objgen, 0) == 1 else 99
+            reason = _ineligible_reason(x, info, uses)
             info['name'] = name
             info['eligible'] = reason is None
             if reason:
@@ -316,6 +325,7 @@ def optimize(src, out, workdir):
 
 
 def compare(src, out, workdir):
+    sys.setrecursionlimit(20000)
     """Everything but the replaced images must be identical (object graph walk)."""
     import pikepdf
     from PIL import Image, ImageChops
@@ -327,7 +337,10 @@ def compare(src, out, workdir):
     image_keys = {'/Width', '/Height', '/DecodeParms', '/Filter', '/Length', '/Decode'}
 
     def cmp(x, y, path, depth=0):
-        if len(problems) > 20 or depth > 200:
+        if len(problems) > 20:
+            return
+        if depth > 2000:  # e.g. an extremely long outline chain: fail closed, never pass unverified
+            problems.append(f'{path[:80]}: structure too deep to verify')
             return
         if isinstance(x, pikepdf.Object) and x.is_indirect:
             if not (isinstance(y, pikepdf.Object) and y.is_indirect):

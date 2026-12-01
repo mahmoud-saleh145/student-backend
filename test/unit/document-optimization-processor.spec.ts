@@ -1,5 +1,5 @@
 import { DocumentOptimizationStatus, DocumentOptimizationTarget } from '@prisma/client';
-import { UnrecoverableError } from 'bullmq';
+import { DelayedError, UnrecoverableError } from 'bullmq';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -69,13 +69,22 @@ function world(opts: { target?: DocumentOptimizationTarget; doc?: Partial<Doc>; 
       Object.assign(d, data);
       return { count: 1 };
     }),
+    count: jest.fn(async ({ where }: { where: { objectKey: string } }) => Object.values(docs).filter((d) => d.objectKey === where.objectKey).length),
+  };
+  type RowWhere = { id: string; attempts?: number; status?: DocumentOptimizationStatus | { in?: DocumentOptimizationStatus[]; notIn?: DocumentOptimizationStatus[] } };
+  const matches = (r: Row, w: RowWhere) => {
+    if (w.attempts !== undefined && r.attempts !== w.attempts) return false;
+    if (typeof w.status === 'string') return r.status === w.status;
+    if (w.status?.in && !w.status.in.includes(r.status)) return false;
+    if (w.status?.notIn && w.status.notIn.includes(r.status)) return false;
+    return true;
   };
   const optModel = {
     findUnique: jest.fn(async ({ where }: { where: { id: string } }) => (rows[where.id] ? { ...rows[where.id] } : null)),
     update: jest.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => applyRowUpdate(where.id, data)),
-    updateMany: jest.fn(async ({ where, data }: { where: { id: string; status: { in: DocumentOptimizationStatus[] } }; data: Record<string, unknown> }) => {
+    updateMany: jest.fn(async ({ where, data }: { where: RowWhere; data: Record<string, unknown> }) => {
       const r = rows[where.id];
-      if (!r || !where.status.in.includes(r.status)) return { count: 0 };
+      if (!r || !matches(r, where)) return { count: 0 };
       applyRowUpdate(where.id, data);
       return { count: 1 };
     }),
@@ -86,12 +95,12 @@ function world(opts: { target?: DocumentOptimizationTarget; doc?: Partial<Doc>; 
     // All-or-nothing: snapshot and restore on throw.
     $transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>): Promise<unknown> => {
       const snapDocs = JSON.parse(JSON.stringify(docs, (_, v) => (typeof v === 'bigint' ? `${v}n` : v)));
-      const snapRows = { ...rows };
+      const snapRows = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, { ...v }]));
       try {
         return await fn(client);
       } catch (e) {
         for (const id of Object.keys(docs)) docs[id].objectKey = snapDocs[id].objectKey;
-        Object.assign(rows, snapRows);
+        for (const id of Object.keys(rows)) Object.assign(rows[id], snapRows[id]);
         throw e;
       }
     }),
@@ -124,11 +133,22 @@ function world(opts: { target?: DocumentOptimizationTarget; doc?: Partial<Doc>; 
       return { outcome, cleanup };
     }),
   };
-  const processor = new DocumentOptimizationProcessor(prisma as never, storage as never, runner as never);
-  const job = (attemptsMade = 0) => ({ data: { optimizationId: 'opt_1' }, attemptsMade, opts: { attempts: 3 } }) as never;
+  const active = { video: 0, mobile: 0 };
+  const videoQueue = { getActiveCount: jest.fn(async () => active.video) };
+  const mobileQueue = { getActiveCount: jest.fn(async () => active.mobile) };
+  const processor = new DocumentOptimizationProcessor(prisma as never, storage as never, runner as never, videoQueue as never, mobileQueue as never);
+  const delayed: number[] = [];
+  const job = (attemptsMade = 0, data: Record<string, unknown> = {}) =>
+    ({
+      data: { optimizationId: 'opt_1', ...data },
+      attemptsMade,
+      opts: { attempts: 3 },
+      updateData: jest.fn(async function (this: { data: unknown }, d: unknown) { this.data = d; }),
+      moveToDelayed: jest.fn(async (at: number) => { delayed.push(at); }),
+    }) as never;
 
   return {
-    docs, rows, objects, storage, runner, cleanup, processor, job, prisma,
+    docs, rows, objects, storage, runner, cleanup, processor, job, prisma, active, delayed,
     optimized: async (): Promise<OptimizerOutcome> => ({
       decision: 'optimized', outPath, sourceSha256: 'src-sha', sourceSize: 8_000_000,
       outSha256: await sha256File(outPath), outSize: 2_000_000, details: { replaced: [{ page: 1 }] },
@@ -293,5 +313,92 @@ describe('DocumentOptimizationProcessor', () => {
     const uploaded = w.storage.putFile.mock.calls[0][0].objectKey;
     expect(w.objects.has(uploaded)).toBe(false);
     expect(w.docs.doc_1.objectKey).toBe(ORIGINAL);
+  });
+  describe('video first', () => {
+    it.each([['mobile HLS', 'mobile'], ['Gumlet hand-off', 'video']] as const)(
+      'waits without starting while a %s job is active, and consumes no attempt',
+      async (_label, which) => {
+        const w = world();
+        w.active[which] = 1;
+        w.setOutcome(await w.optimized());
+        const j = w.job();
+        await expect(w.processor.process(j, 'token')).rejects.toBeInstanceOf(DelayedError);
+        expect(w.runner.run).not.toHaveBeenCalled();
+        expect(w.rows.opt_1).toMatchObject({ status: 'PENDING', attempts: 0 });
+        expect(w.delayed[0]).toBeGreaterThan(Date.now() + 60_000);
+        expect((j as { data: { waitingForVideoSince?: number } }).data.waitingForVideoSince).toEqual(expect.any(Number));
+      },
+    );
+
+    it('runs once video work is idle', async () => {
+      const w = world();
+      w.setOutcome(await w.optimized());
+      await w.processor.process(w.job(0, { waitingForVideoSince: Date.now() - 600_000 }), 'token');
+      expect(w.rows.opt_1.status).toBe('OPTIMIZED');
+    });
+
+    it('stops waiting after the bound, so a permanent video backlog cannot starve documents', async () => {
+      const w = world();
+      w.active.mobile = 1;
+      w.setOutcome(await w.optimized());
+      await w.processor.process(w.job(0, { waitingForVideoSince: Date.now() - 13 * 3600_000 }), 'token');
+      expect(w.rows.opt_1.status).toBe('OPTIMIZED');
+      expect(w.delayed).toEqual([]);
+    });
+  });
+  describe('crash safety and duplicate runs', () => {
+    it('gives up after 6 starts without finishing (repeated worker kills), leaving the original', async () => {
+      const w = world({ row: { status: DocumentOptimizationStatus.RUNNING, attempts: 6 } });
+      await w.processor.process(w.job());
+      expect(w.runner.run).not.toHaveBeenCalled();
+      expect(w.rows.opt_1.status).toBe('FAILED');
+      expect(w.rows.opt_1.reason).toMatch(/started 6 times/);
+      expect(w.docs.doc_1.objectKey).toBe(ORIGINAL);
+    });
+
+    it('a job that stalled past the limit is recorded as FAILED', async () => {
+      const w = world({ row: { status: DocumentOptimizationStatus.RUNNING, attempts: 2 } });
+      await w.processor.onFailed({ data: { optimizationId: 'opt_1' }, attemptsMade: 0, opts: { attempts: 3 } } as never, new Error('job stalled more than allowable limit'));
+      expect(w.rows.opt_1.status).toBe('FAILED');
+    });
+
+    it('a stale duplicate run that lost the claim never activates, overwrites or deletes the newer run\'s work', async () => {
+      const w = world();
+      w.setOutcome(await w.optimized());
+      // While this run optimizes, a re-delivered copy of the job claims the row.
+      w.duringRun(() => {
+        w.rows.opt_1.attempts += 1;
+      });
+      const result = await w.processor.process(w.job());
+      expect(result).toEqual({ skipped: 'claimed by another run' });
+      expect(w.docs.doc_1.objectKey).toBe(ORIGINAL);
+      expect(w.rows.opt_1.status).toBe('RUNNING'); // untouched by the stale run
+      expect(w.storage.putFile).not.toHaveBeenCalled(); // its key write was refused, so nothing was uploaded
+    });
+
+    it('losing the claim between upload and activation removes only its own upload', async () => {
+      const w = world();
+      w.setOutcome(await w.optimized());
+      w.storage.downloadToFile.mockImplementationOnce(async (_b: string, key: string, dest: string) => {
+        writeFileSync(dest, w.objects.get(key)!);
+        w.rows.opt_1.attempts += 1; // the newer run claims the row now
+      });
+      await w.processor.process(w.job());
+      const uploaded = w.storage.putFile.mock.calls[0][0].objectKey;
+      expect(w.objects.has(uploaded)).toBe(false);
+      expect(w.docs.doc_1.objectKey).toBe(ORIGINAL);
+      expect(w.rows.opt_1.status).toBe('RUNNING');
+    });
+
+    it('never deletes a recorded key that a document serves, even after a lost race', async () => {
+      const live = 'attachments/course_1/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.pdf';
+      const w = world({ row: { status: DocumentOptimizationStatus.RUNNING, optimizedKey: live, attempts: 1 } });
+      // Another document (or this one, activated by a newer run) serves that key.
+      w.docs.other = { id: 'other', objectKey: live, sizeBytes: 1n, deletedAt: null };
+      w.objects.set(live, Buffer.from('live'));
+      w.setOutcome({ decision: 'skip', reason: 'no heavy bilevel scans' });
+      await w.processor.process(w.job());
+      expect(w.objects.has(live)).toBe(true);
+    });
   });
 });

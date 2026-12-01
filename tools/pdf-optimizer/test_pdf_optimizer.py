@@ -272,6 +272,18 @@ class OptimizerTests(unittest.TestCase):
             add_page(pdf, {'/Scan': x}, full_page('Scan'))
         self.assertSkipped(self.s.build('shared.pdf', [pages]), 'no heavy bilevel scans')
 
+    def test_pages_sharing_one_resources_dictionary_not_touched(self):
+        # One indirect /Resources dict referenced by two pages: the image object
+        # has a single reference but is drawn on both pages.
+        def pages(pdf):
+            x = image_xobject(pdf, scan_bitmap(4968, 7016))
+            res = pdf.make_indirect(Dictionary(XObject=Dictionary({'/Scan': x})))
+            for _ in range(2):
+                pdf.pages.append(pikepdf.Page(Dictionary(Type=Name.Page, MediaBox=Array([0, 0, *A4]), Resources=res,
+                                                         Contents=pdf.make_stream(full_page('Scan')))))
+        res = self.assertSkipped(self.s.build('shared-res.pdf', [pages]), 'no heavy bilevel scans')
+        self.assertTrue(any('drawn 2 times' in r for r in res['imageReasons']), res)
+
     def test_unsupported_image_keys_not_touched(self):
         def page(pdf):
             x = image_xobject(pdf, scan_bitmap(4968, 7016))
