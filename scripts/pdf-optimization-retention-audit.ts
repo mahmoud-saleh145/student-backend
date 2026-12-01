@@ -28,6 +28,8 @@ import { DocumentOptimizationTarget, PrismaClient } from '@prisma/client';
 import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { writeFileSync } from 'node:fs';
 
+import { storageConfig } from '../src/config/configuration';
+
 type Category =
   | 'original-rollback-copy'
   | 'original-live'
@@ -41,16 +43,17 @@ async function main(): Promise<void> {
   const jsonAt = process.argv.indexOf('--json');
   const jsonOut = jsonAt >= 0 ? process.argv[jsonAt + 1] : undefined;
   const prisma = new PrismaClient();
-  const e = process.env;
-  // Same endpoint rules as src/config/configuration.ts: an explicit endpoint
-  // wins; without an account id (a local S3 store) path-style URLs are used.
+  // The application's own storage settings (src/config/configuration.ts), so
+  // this audit reads exactly where the API and worker write. Rebuilding them
+  // here once got `R2_ENDPOINT=` (empty, as in production) wrong.
+  const cfg = storageConfig();
   const s3 = new S3Client({
-    region: e.R2_REGION ?? 'auto',
-    endpoint: e.R2_ENDPOINT ?? `https://${e.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-    forcePathStyle: !e.R2_ACCOUNT_ID,
-    credentials: { accessKeyId: e.R2_ACCESS_KEY_ID ?? '', secretAccessKey: e.R2_SECRET_ACCESS_KEY ?? '' },
+    region: cfg.region,
+    endpoint: cfg.endpoint,
+    forcePathStyle: cfg.forcePathStyle,
+    credentials: { accessKeyId: cfg.accessKeyId, secretAccessKey: cfg.secretAccessKey },
   });
-  const bucketFor = (key: string) => (key.startsWith('library/') ? e.R2_BUCKET_LIBRARY || e.R2_BUCKET_UPLOADS : e.R2_BUCKET_MEDIA);
+  const bucketFor = (key: string) => (key.startsWith('library/') ? cfg.buckets.library : cfg.buckets.media);
   const head = async (key: string, recorded: bigint | null): Promise<number | null> => {
     if (noHead) return recorded === null ? null : Number(recorded);
     try {
