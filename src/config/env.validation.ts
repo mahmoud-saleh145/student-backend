@@ -258,6 +258,7 @@ export class EnvironmentVariables {
   @IsOptional() @IsString() REDGE_ROLLOUT_EXCLUDED_VIDEO_IDS?: string;
   @IsOptional() @IsString() REDGE_WIDEVINE_AUTH_CODE?: string;
   @IsOptional() @IsString() REDGE_KEY_ROOT_R1?: string;
+  @IsOptional() @IsString() REDGE_KEY_CHECK_CHALLENGE?: string;
   @IsOptional() @IsString() REDGE_PACKAGER_PATH?: string;
   @IsOptional() @IsString() REDGE_LOCAL_REQUEST_BUDGET_DIR?: string;
   @IsOptional() @IsString() REDGE_LOCAL_REQUEST_LIMIT?: string;
