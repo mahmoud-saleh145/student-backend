@@ -11,7 +11,7 @@ describe('manual Redge scheduling', () => {
     const objectSizeStrict = jest.fn().mockResolvedValue(100);
     const service = Object.assign(Object.create(VideosService.prototype), {
       prisma: { video: { findMany } }, storage: { objectSizeStrict },
-      redgeUploads: { isEnabled: () => true, status, record },
+      redgeUploads: { isManualEnabled: () => true, status, record },
     });
     return { service, findMany, status, record, objectSizeStrict };
   }
@@ -30,6 +30,7 @@ describe('manual Redge scheduling', () => {
     });
     expect(objectSizeStrict).toHaveBeenCalledTimes(1);
     expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith({ id: 'pending', sourceKey: 'source-b' }, true, 'manual');
   });
 
   it('rejects the whole selection before enqueueing if a video is out of scope', async () => {
@@ -86,6 +87,45 @@ describe('exclusive Redge uploads', () => {
       fields[field] = 'false';
       expect(service.canCreateExclusiveUpload()).toBe(false);
       fields[field] = 'true';
+    }
+  });
+});
+
+describe('independent Redge processing flags', () => {
+  it.each([
+    [false, false], [true, false], [false, true], [true, true],
+  ])('keeps manual=%s independent of auto=%s', async (manual, auto) => {
+    const add = jest.fn().mockResolvedValue({});
+    const upsert = jest.fn().mockResolvedValue({ status: 'QUEUED', retryNumber: 0 });
+    const service = new RedgeUploadQueue(
+      { redgeDashAsset: { upsert } } as never,
+      { get: (key: string) => key === 'REDGE_MANUAL_PROCESS' ? String(manual) : String(auto) } as never,
+      { add } as never,
+    );
+    await service.record({ id: 'ordinary', sourceKey: 'ordinary-source' }, true);
+    await service.record({ id: 'pilot', sourceKey: 'pilot-source' }, true, 'manual');
+    expect(upsert.mock.calls.map(([input]) => input.create.videoId)).toEqual([
+      ...(auto ? ['ordinary'] : []), ...(manual ? ['pilot'] : []),
+    ]);
+    expect(add).toHaveBeenCalledTimes(Number(manual) + Number(auto));
+  });
+});
+
+describe('manual-only worker registration', () => {
+  it('enables only the requested Redge processor when manual processing is on', async () => {
+    const { selectProcessors } = await import('../../src/jobs/jobs.module');
+    const { RedgeVideoProcessor } = await import('../../src/jobs/processors/redge-video.processor');
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env, REDGE_AUTO_PROCESS: 'false', REDGE_MANUAL_PROCESS: 'true',
+    });
+    try {
+      expect(selectProcessors('redge-video-processing', false)).toEqual([RedgeVideoProcessor]);
+      expect(selectProcessors(undefined, false)).toContain(RedgeVideoProcessor);
+      process.env.REDGE_MANUAL_PROCESS = 'false';
+      expect(selectProcessors('redge-video-processing', false)).toEqual([]);
+      expect(selectProcessors(undefined, false)).not.toContain(RedgeVideoProcessor);
+    } finally {
+      env.restore();
     }
   });
 });

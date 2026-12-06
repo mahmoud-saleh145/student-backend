@@ -250,6 +250,7 @@ export class EnvironmentVariables {
 
   // Redge switches stay opt-in and retain their literal string form.
   @IsOptional() @IsIn(['true', 'false']) REDGE_AUTO_PROCESS?: 'true' | 'false';
+  @IsOptional() @IsIn(['true', 'false']) REDGE_MANUAL_PROCESS?: 'true' | 'false';
   @IsOptional() @IsIn(['true', 'false']) REDGE_WIDEVINE_ENABLED?: 'true' | 'false';
   @IsOptional() @IsIn(['true', 'false']) REDGE_ROLLOUT_READY?: 'true' | 'false';
   @IsOptional() @IsIn(['true', 'false']) REDGE_EXCLUSIVE_NEW_UPLOADS?: 'true' | 'false';
