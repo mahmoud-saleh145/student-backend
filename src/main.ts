@@ -1,3 +1,5 @@
+import { RedisService } from './redis/redis.service';
+import { runRedgeStartupKeyCheck } from './modules/playback/redge-key-check';
 import 'source-map-support/register';
 
 import { Logger, VersioningType } from '@nestjs/common';
@@ -183,6 +185,14 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
 
   await app.listen(cfg.port, '0.0.0.0');
+  const redgeKeyCheck = process.env.REDGE_KEY_CHECK_CHALLENGE;
+  if (redgeKeyCheck) {
+    void runRedgeStartupKeyCheck(
+      app.get(RedisService), redgeKeyCheck, process.env.REDGE_KEY_ROOT_R1 ?? '',
+      process.env.REDGE_WIDEVINE_AUTH_CODE ?? '',
+    ).then((passed) => logger.log(passed ? 'Redge key check PASS' : 'Redge key check FAIL'))
+      .catch(() => logger.log('Redge key check FAIL'));
+  }
 
   logger.log(`API listening on :${cfg.port} (${cfg.env})`);
   logger.log(`Base path  /${cfg.apiPrefix}/v${cfg.apiVersion}`);
