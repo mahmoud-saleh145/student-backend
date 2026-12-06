@@ -825,6 +825,7 @@ describe('I7: Library URLs are signed in exactly one place', () => {
       'modules/library/library-documents.service.ts',
       'modules/playback/manifest.service.ts',
       'modules/playback/playback.service.ts',
+      'modules/playback/redge-manifest.service.ts',
     ]);
     // No other signer passes a Library ticket id. (playback.service.ts knows the
     // prefixes for its liveness check; it must never MINT one.)

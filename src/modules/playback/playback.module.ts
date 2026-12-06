@@ -10,15 +10,22 @@ import { ManifestService } from './manifest.service';
 import { MediaOriginController } from './media-origin.controller';
 import { PlaybackController } from './playback.controller';
 import { PlaybackService } from './playback.service';
+import { RedgeWidevineService } from './redge-widevine.service';
+import { RedgeLicenseController } from './redge-license.controller';
+import { RedgeLicenseService } from './redge-license.service';
+import { RedgeManifestService } from './redge-manifest.service';
 
 @Module({
   imports: [DevicesModule],
 
   // MediaOriginController is registered last so its `playback/media/*`
   // wildcard cannot shadow the specific playback and manifest routes.
-  controllers: [PlaybackController, ManifestController, MediaOriginController],
+  controllers: [PlaybackController, RedgeLicenseController, ManifestController, MediaOriginController],
   providers: [
     PlaybackService,
+    RedgeWidevineService,
+    RedgeLicenseService,
+    RedgeManifestService,
     ManifestService,
     GumletDrmService,
     DrmVerificationService,

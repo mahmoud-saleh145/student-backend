@@ -157,6 +157,25 @@ export class MediaOriginController {
       }
     }
 
+    const range = req.headers.range;
+    if (req.method === 'GET' && range && /^dash\/[\w-]+\/[\w-]+\/(?:audio|video-(?:480|720))\.mp4$/.test(objectKey)) {
+      const fields = /^bytes=(\d{1,15})-(\d{1,15})$/.exec(range);
+      const length = fields ? Number(fields[2]) - Number(fields[1]) + 1 : 0;
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      if (length < 1 || length > 32 * 1024 * 1024) {
+        res.status(416).end();
+        return;
+      }
+      const partial = await this.storage.getObjectRange('media', objectKey, range);
+      res.setHeader('Content-Type', MediaOriginController.contentTypeFor(objectKey));
+      res.setHeader('Content-Range', partial.contentRange);
+      res.setHeader('Content-Length', String(partial.body.length));
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+      res.status(206).send(partial.body);
+      return;
+    }
     // Bucket-aware: a `library/…` key lives in the Library store, everything
     // else on `media`. This was hard-coded to 'media', so a Library document —
     // which is written to the Library bucket — could never be read back.

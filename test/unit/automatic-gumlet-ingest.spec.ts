@@ -207,7 +207,7 @@ describe('Gumlet failures never expose the original video', () => {
 });
 
 describe('upload completion triggers ingestion', () => {
-  it('enqueues processing on complete, which is what drives Gumlet ingestion', async () => {
+  it.each(['gumlet', 'redge'])('queues the correct processing path for a %s upload', async (provider) => {
     const enqueued: unknown[] = [];
     const updates: Record<string, unknown>[] = [];
 
@@ -215,14 +215,15 @@ describe('upload completion triggers ingestion', () => {
       video: {
         findFirst: jest.fn(async () => ({
           id: 'v_1', courseId: 'c_1', sourceKey: 'source/v_1/a.mp4',
-          status: 'UPLOADING', lessonId: 'l_1', drmProvider: 'gumlet',
+          status: 'UPLOADING', lessonId: 'l_1', drmProvider: provider,
         })),
         update: jest.fn(async (a: { data: Record<string, unknown> }) => { updates.push(a.data); return {}; }),
         updateMany: jest.fn(async (a: { data: Record<string, unknown> }) => { updates.push(a.data); return { count: 1 }; }),
       },
       playbackTicket: { updateMany: jest.fn(async () => ({})) },
     };
-    const storage = { objectSizeStrict: jest.fn(async () => 1234) };
+    const storage = { objectSizeStrict: jest.fn(async () => 1234), pruneSupersededSources: jest.fn() };
+    const record = jest.fn().mockResolvedValue('QUEUED');
     const queue = {
       add: jest.fn(async (_n: string, data: unknown) => { enqueued.push(data); return { id: 'job_1' }; }),
       getJob: jest.fn(async () => null),
@@ -248,9 +249,16 @@ describe('upload completion triggers ingestion', () => {
       { getOrThrow: () => cfg } as never,
       lessonVideos as never,
       {} as never, // gumletIngest - unused by completeUpload
+      undefined, undefined, { record } as never,
     );
 
-    await svc.completeUpload('v_1', { id: 'u_1', role: 'ADMIN' } as never);
+    const result = await svc.completeUpload('v_1', { id: 'u_1', role: 'ADMIN' } as never);
+    expect(record).toHaveBeenCalledTimes(1);
+    if (provider === 'redge') {
+      expect(enqueued).toHaveLength(0);
+      expect(result).toMatchObject({ gumlet: { queued: false }, redge: { status: 'QUEUED' } });
+      return;
+    }
 
     // A transcode job was queued. The worker reads drmProvider from the DB and
     // routes to Gumlet with DRM - that is the automatic path, no admin action.

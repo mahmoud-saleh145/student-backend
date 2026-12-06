@@ -77,6 +77,18 @@ export class ManifestService {
     return `${base}/${this.app.apiPrefix}/v${this.app.apiVersion}/playback/manifest/${ticketId}/master.m3u8?exp=${exp}&sig=${sig}`;
   }
 
+  buildRedgeTarget(ticketId: string, videoId: string) {
+    const base = this.app.publicUrl.replace(/\/$/, '');
+    const route = `${base}/${this.app.apiPrefix}/v${this.app.apiVersion}/playback/tickets/${encodeURIComponent(ticketId)}`;
+    return {
+      manifestUrl: `${route}/dash/${encodeURIComponent(videoId)}/manifest.mpd`,
+      playbackHeaders: {},
+      drm: { scheme: 'widevine' as const, licenseUrl: `${route}/widevine`, certificateUrl: null,
+        licenseHeaders: {}, licenseTransport: 'redge-proxy' as const },
+      embedUrl: null,
+    };
+  }
+
   private buildMediaUrl(ticketId: string, height: number, exp: number): string {
     const sig = this.sign(`media:${ticketId}:${height}:${exp}`);
     const base = this.app.publicUrl.replace(/\/$/, '');

@@ -1,3 +1,4 @@
+import { RedgeVideoProcessor } from './processors/redge-video.processor';
 import { BullModule } from '@nestjs/bullmq';
 import { Logger, Module, type Type } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -40,6 +41,7 @@ const runWorkers = process.env.RUN_WORKERS === 'true';
 const PROCESSOR_BY_QUEUE: Record<QueueName, Type<unknown>> = {
   [QUEUE_NAMES.video]: VideoProcessor,
   [QUEUE_NAMES.mobileVideo]: MobileVideoProcessor,
+  [QUEUE_NAMES.redgeVideo]: RedgeVideoProcessor,
   [QUEUE_NAMES.push]: PushProcessor,
   [QUEUE_NAMES.maintenance]: MaintenanceProcessor,
   [QUEUE_NAMES.analytics]: AnalyticsProcessor,
@@ -65,14 +67,14 @@ export function selectProcessors(
     .filter(Boolean)
     // PDF optimization is opt-in: with the switch off its consumer is not
     // registered at all, so it adds no Redis polling, even when named here.
-    .filter((n) => pdfOptimizationEnabled || n !== QUEUE_NAMES.documentOptimization);
+    .filter((n) => (pdfOptimizationEnabled || n !== QUEUE_NAMES.documentOptimization) && (process.env.REDGE_AUTO_PROCESS === 'true' || n !== QUEUE_NAMES.redgeVideo));
   // Only naming the (disabled) document queue gives an idle worker; an empty
   // or separator-only value still means every queue, as before.
   const named = (spec ?? '').split(',').some((n) => n.trim() !== '');
   if (names.length === 0 && named) return [];
   if (names.length === 0) {
     return Object.entries(PROCESSOR_BY_QUEUE)
-      .filter(([queue]) => pdfOptimizationEnabled || queue !== QUEUE_NAMES.documentOptimization)
+      .filter(([queue]) => (pdfOptimizationEnabled || queue !== QUEUE_NAMES.documentOptimization) && (process.env.REDGE_AUTO_PROCESS === 'true' || queue !== QUEUE_NAMES.redgeVideo))
       .map(([, processor]) => processor);
   }
   return names.map((name) => {
@@ -126,6 +128,7 @@ if (!runWorkers && process.env.NODE_ENV !== 'test') {
     BullModule.registerQueue(
       { name: QUEUE_NAMES.video },
       { name: QUEUE_NAMES.mobileVideo },
+      { name: QUEUE_NAMES.redgeVideo },
       { name: QUEUE_NAMES.push },
       { name: QUEUE_NAMES.maintenance },
       { name: QUEUE_NAMES.analytics },

@@ -114,7 +114,7 @@ export default {
     // decoding, so an encoded or traversing path cannot reach this branch; it
     // falls through to the signed path below and is refused there exactly as
     // before. A signed URL (one carrying `sig`) always takes the signed path.
-    if (!url.searchParams.has('sig')) {
+    if (env.REDGE_TEST_RUN_ID === undefined && !url.searchParams.has('sig')) {
       const publicKey = publicImageKey(url.pathname);
       if (publicKey) return servePublicImage(request, env, ctx, publicKey);
     }
@@ -130,6 +130,13 @@ export default {
     if (objectKey.startsWith('uploads/') || objectKey.includes('/source/')) {
       return deny(403, 'forbidden_prefix', origin);
     }
+
+    const dash = /^dash\/[\w-]+\/[\w-]+\/(?:audio|video-(?:480|720))\.mp4$/.test(objectKey);
+    const fixture = env.REDGE_TEST_RUN_ID;
+    if (fixture !== undefined && (!dash || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(fixture))) {
+      return deny(403, 'fixture_path_denied', origin);
+    }
+    const storageKey = fixture ? 'uploads/redge-verification/' + fixture + '/' + objectKey : objectKey;
 
     const exp = Number(url.searchParams.get('exp') ?? 0);
     const uid = url.searchParams.get('uid') ?? '';
@@ -173,7 +180,36 @@ export default {
     // JSON, or anything but a clear boolean, the answer is 503: nothing was
     // decided, and trying again may work. A clear `live: false` is 403.
     // Attachment and video grants keep the behaviour below.
-    if (isLibraryTicket(tid)) {
+    if (dash) {
+      if (!tid || !sid || !did) return deny(403, 'unsigned', origin);
+      if (env.TICKET_CHECK !== 'true' || !env.API_ORIGIN || !env.EDGE_LIVENESS_SECRET) {
+        return deny(503, 'ticket_unverifiable', origin);
+      }
+      let live;
+      try {
+        const [,,generation] = objectKey.split('/');
+        const video = objectKey.split('/')[1];
+        const params = new URLSearchParams({
+          ticket: tid, uid, sid, did, video, generation,
+          nonce: crypto.randomUUID(), ts: String(Date.now()),
+        });
+        const route = fixture ? '/verify-redge-ticket' : '/api/v1/playback/redge/edge-state';
+        const query = params.toString();
+        const path = route + '?' + query;
+        const proof = await hmacBase64Url(env.EDGE_LIVENESS_SECRET, path);
+        const response = await fetch(env.API_ORIGIN + (fixture ? path : route), {
+          ...(fixture ? {} : { method: 'POST', body: JSON.stringify({ query }) }),
+          headers: { 'x-redge-proof': proof, ...(fixture ? {} : { 'content-type': 'application/json' }) },
+          signal: AbortSignal.timeout(5000), redirect: 'manual',
+        });
+        if (response.status !== 200) return deny(503, 'ticket_unverifiable', origin);
+        const payload = await response.json();
+        live = payload?.data?.live ?? payload?.live;
+      } catch {
+        return deny(503, 'ticket_unverifiable', origin);
+      }
+      if (live !== true) return deny(live === false ? 403 : 503, 'ticket_unverifiable', origin);
+    } else if (isLibraryTicket(tid)) {
       if (env.TICKET_CHECK !== 'true' || !env.API_ORIGIN) {
         return deny(503, 'ticket_unverifiable', origin);
       }
@@ -208,28 +244,28 @@ export default {
     const store = objectKey.startsWith('library/') && env.LIBRARY ? env.LIBRARY : env.MEDIA;
 
     if (range === UNSATISFIABLE) {
-      const head = await store.head(objectKey);
+      const head = await store.head(storageKey);
       if (!head) return deny(404, 'not_found', origin);
       return unsatisfiable(head.size, origin);
     }
 
     let object;
     if (request.method === 'HEAD') {
-      object = await store.head(objectKey);
+      object = await store.head(storageKey);
     } else {
       try {
-        object = await store.get(objectKey, range ? { range } : undefined);
+        object = await store.get(storageKey, range ? { range } : undefined);
       } catch (error) {
         // R2 refuses a range it cannot serve as asked. Learn the size, and
         // either refuse a range that starts past the end (416) or ask again
         // with the range clamped to the object: "bytes=0-99999999" is a valid
         // request for the whole file, not an error.
         if (!range) throw error;
-        const head = await store.head(objectKey);
+        const head = await store.head(storageKey);
         if (!head) return deny(404, 'not_found', origin);
         const span = servedRange(range, head.size);
         if (!span) return unsatisfiable(head.size, origin);
-        object = await store.get(objectKey, {
+        object = await store.get(storageKey, {
           range: { offset: span.start, length: span.end - span.start + 1 },
         });
       }
@@ -369,7 +405,7 @@ function timingSafeEqual(a, b) {
 
 /** "hls/<videoId>/720p/seg00042.ts" → 720 */
 function renditionHeight(objectKey) {
-  const match = objectKey.match(/\/(\d{3,4})p\//);
+  const match = objectKey.match(/\/(\d{3,4})p\//) ?? /^dash\/[\w-]+\/[\w-]+\/video-(480|720)\.mp4$/.exec(objectKey);
   return match ? Number(match[1]) : null;
 }
 

@@ -1,6 +1,7 @@
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 
+import { RedgeUploadQueue } from './redge-upload-queue.service';
 import { QUEUE_NAMES } from '../../jobs/queue.constants';
 import { PlaybackModule } from '../playback/playback.module';
 import { NotificationsModule } from '../notifications/notifications.module';
@@ -18,7 +19,7 @@ import { VideoPipelineReconciler } from './video-pipeline-reconciler.service';
 
 @Module({
   imports: [
-    BullModule.registerQueue({ name: QUEUE_NAMES.video }, { name: QUEUE_NAMES.mobileVideo }),
+    BullModule.registerQueue({ name: QUEUE_NAMES.video }, { name: QUEUE_NAMES.mobileVideo }, { name: QUEUE_NAMES.redgeVideo }),
     NotificationsModule,
     // The once-only "new video" notification, shared by both pipelines and
     // by the lesson module (a draft's announcement goes out on publish).
@@ -30,6 +31,7 @@ import { VideoPipelineReconciler } from './video-pipeline-reconciler.service';
   controllers: [VideosController, GumletWebhookController],
   providers: [
     VideosService,
+    RedgeUploadQueue,
     GumletIngestService,
     GumletWebhookService,
     GumletMigrationService,
@@ -44,6 +46,7 @@ import { VideoPipelineReconciler } from './video-pipeline-reconciler.service';
   ],
   exports: [
     VideosService,
+    RedgeUploadQueue,
     GumletIngestService,
     GumletWebhookService,
     GumletMigrationService,

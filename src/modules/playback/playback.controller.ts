@@ -75,7 +75,7 @@ export class IssueTicketDto {
    * (including the native apps, which never send it) is unaffected. Honoured
    * only when GUMLET_WEB_EMBED_ENABLED is true.
    */
-  @IsOptional() @IsIn(['embed']) delivery?: string;
+  @IsOptional() @IsIn(['embed', 'redge', 'auto']) delivery?: 'embed' | 'redge' | 'auto';
 
   /**
    * What this client build can play. An app that does not declare
@@ -169,7 +169,7 @@ export class PlaybackController {
       // The lecture the viewer is on. Entitlement is resolved against THIS, so a
       // reused asset is authorised in the destination course's context.
       lessonId: dto.lessonId,
-      delivery: dto.delivery === 'embed' ? 'embed' : undefined,
+      delivery: dto.delivery,
       capabilities: dto.capabilities,
       devicePlatform: req.deviceContext?.platform ?? null,
       appBuild: req.deviceContext?.appBuild ?? null,

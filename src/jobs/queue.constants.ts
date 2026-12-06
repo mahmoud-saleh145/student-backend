@@ -16,6 +16,7 @@ export const QUEUE_NAMES = {
    * that must never delay a Gumlet ingest, an announcement or a push.
    */
   mobileVideo: 'mobile-video-processing',
+  redgeVideo: 'redge-video-processing',
   push: 'push-delivery',
   maintenance: 'maintenance',
   analytics: 'analytics',

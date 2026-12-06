@@ -117,7 +117,8 @@ class DrmGatePass {
  *           URLs at the media edge. Only ever chosen for an ACTIVE Android/iOS
  *           device binding, and only when the ladder exists.
  */
-type DeliveryPlan = { delivery: 'gumlet'; drmGate: DrmGatePass } | { delivery: 'hls' };
+type DeliveryPlan = { delivery: 'gumlet'; drmGate: DrmGatePass } | { delivery: 'hls' } |
+  { delivery: 'redge'; assetId: string };
 
 /** An attached, non-deleted lecture as loaded for ticket authorisation. */
 type PlayableLesson = {
@@ -141,6 +142,7 @@ export interface PlaybackTicketResponse {
     licenseUrl: string | null;
     certificateUrl: string | null;
     licenseHeaders: Record<string, string>;
+    licenseTransport?: 'redge-proxy';
   };
   /**
    * TEMPORARY playback hotfix: signed URL of Gumlet's own embed player. Set
@@ -214,7 +216,7 @@ export class PlaybackService {
     private readonly security: SecurityEventService,
     private readonly gumlet: GumletDrmService,
     private readonly drmVerification: DrmVerificationService,
-    config: ConfigService,
+    private readonly config: ConfigService,
   ) {
     this.cfg = config.getOrThrow<PlaybackConfig>('playback');
     this.videoCfg = config.getOrThrow<VideoConfig>('video');
@@ -248,7 +250,7 @@ export class PlaybackService {
      */
     lessonId?: string;
     /** TEMPORARY hotfix: explicit web opt-in to Gumlet's embed player. */
-    delivery?: 'embed';
+    delivery?: 'embed' | 'redge' | 'auto';
     /** Client build capabilities; `hls-aes128` opts a mobile device into the independent pipeline. */
     capabilities?: string[];
     /**
@@ -335,8 +337,22 @@ export class PlaybackService {
     // ladder are refused right here, as always; and the deferred case still
     // passes every lesson, entitlement, device, concurrency and play-limit
     // check before a grant exists.
+    const directRedge = params.delivery === 'redge';
+    const automaticRedge = params.delivery === 'auto';
+    const compatibleRedgeClient = params.platform === 'web' &&
+      /Windows NT 10\.0/.test(params.userAgent ?? '') &&
+      /(?:Chrome|Edg)\/\d+/.test(params.userAgent ?? '');
+    let selected = false;
+    let asksRedge = false;
+    if ((directRedge || automaticRedge) && compatibleRedgeClient &&
+        this.config.get<string>('REDGE_WIDEVINE_ENABLED') === 'true') {
+      const rollout = this.config.get<string>('REDGE_ROLLOUT_VIDEO_IDS')?.split(',').map((id) => id.trim()) ?? [];
+      selected = rollout.length > 0 && rollout.every((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id)) && rollout.includes(videoId);
+      const excluded = this.config.get<string>('REDGE_ROLLOUT_EXCLUDED_VIDEO_IDS')?.split(',').some((id) => id.trim() === videoId);
+      asksRedge = !excluded && (selected || this.config.get<string>('REDGE_ROLLOUT_READY') === 'true');
+    }
     const mobileMayCarry = video.status !== VideoStatus.READY && mobileLadderCanCarry(video);
-    if (video.status !== VideoStatus.READY && !mobileMayCarry) {
+    if (video.status !== VideoStatus.READY && !mobileMayCarry && !asksRedge && !directRedge) {
       await this.refuseForVideoStatus(user, video);
     }
 
@@ -439,9 +455,31 @@ export class PlaybackService {
     // Before the stream slot and the play allowance, so a request that is
     // refused here has consumed neither.
     const declaresHls = this.declaresPlayableHls(params);
-    if (mobileMayCarry) {
+    let redgeAssetId: string | undefined;
+    if (directRedge && !asksRedge) throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
+    if (asksRedge) {
+      if (params.platform !== 'web' || user.role !== UserRole.STUDENT || !deviceId ||
+          video.status === VideoStatus.ARCHIVED || video.status === VideoStatus.UPLOADING ||
+          await this.isBoundMobileDevice(deviceId)) {
+        throw new AppException(ErrorCode.PLAYBACK_DENIED);
+      }
+      try {
+        redgeAssetId = await this.requireRedgeAsset(videoId, params.maxHeight ?? null, undefined, video.sourceKey);
+      } catch (error) {
+        const readyOnlyFallback = automaticRedge && !selected && video.status === VideoStatus.READY &&
+          error instanceof AppException && error.code === ErrorCode.VIDEO_NOT_READY;
+        if (!readyOnlyFallback) throw error;
+      }
+    } else if (mobileMayCarry) {
       const servedFromMobile = await this.mobileHlsApplies(deviceId, declaresHls);
       if (!servedFromMobile) await this.refuseForVideoStatus(user, video);
+    }
+
+    if (video.drmProvider === 'redge' && !redgeAssetId &&
+        (!PlaybackService.mobileLadderReady(video) || !await this.mobileHlsApplies(deviceId, declaresHls))) {
+      throw new AppException(ErrorCode.VIDEO_NOT_READY, {
+        message: 'Protected playback is not available for this client yet',
+      });
     }
 
     // --- 7. concurrency ------------------------------------------------------
@@ -462,7 +500,8 @@ export class PlaybackService {
       deviceId,
       maxHeight: params.maxHeight ?? null,
       platform: params.platform,
-      delivery: params.delivery,
+      delivery: params.delivery === 'embed' ? 'embed' : undefined,
+      redgeAssetId,
       clientSupportsHls: declaresHls,
       ip: params.ip,
       userAgent: params.userAgent,
@@ -668,13 +707,14 @@ export class PlaybackService {
      * student. Omitted on first issue.
      */
     stickyDelivery?: 'gumlet' | 'hls';
+    redgeAssetId?: string;
   }): Promise<PlaybackTicketResponse> {
     const { user, video, lesson } = params;
 
     // Decide the pipeline first, then gate it: a Gumlet grant must pass the
     // strict DRM gate before anything is written, and an HLS grant must have
     // its ladder. Nothing is written for a video that fails either.
-    const plan = await this.planDelivery(
+    const plan: DeliveryPlan = params.redgeAssetId ? { delivery: 'redge', assetId: params.redgeAssetId } : await this.planDelivery(
       video,
       params.deviceId,
       params.drmGate,
@@ -719,6 +759,7 @@ export class PlaybackService {
         rotatedFromId: params.rotatedFromId,
         playId: params.playId,
         delivery: plan.delivery,
+        ...(plan.delivery === 'redge' ? { redgeAssetId: plan.assetId } : {}),
       },
     });
 
@@ -740,7 +781,9 @@ export class PlaybackService {
     // URI inside it can be signed for THIS viewer and the AES key can be tied
     // to this ticket. Gumlet-backed videos are the only ones that consume the
     // DRM path, and they carry their own manifest/DRM config.
-    const playback = await this.resolvePlaybackTarget(
+    const playback = plan.delivery === 'redge'
+      ? this.manifest.buildRedgeTarget(ticket.id, video.id)
+      : await this.resolvePlaybackTarget(
       ticket.id,
       {
         id: video.id,
@@ -968,10 +1011,13 @@ export class PlaybackService {
     stickyDelivery?: 'gumlet' | 'hls',
     clientSupportsHls?: boolean,
   ): Promise<DeliveryPlan> {
-    const gumlet = async (): Promise<DeliveryPlan> => ({
-      delivery: 'gumlet',
-      drmGate: reusableGate?.covers(video.id) ? reusableGate : await this.assertStrictDrmGate(video),
-    });
+    const gumlet = async (): Promise<DeliveryPlan> => {
+      if (video.drmProvider === 'redge') throw new AppException(ErrorCode.VIDEO_NOT_READY);
+      return {
+        delivery: 'gumlet',
+        drmGate: reusableGate?.covers(video.id) ? reusableGate : await this.assertStrictDrmGate(video),
+      };
+    };
 
     // The configured switch, possibly overridden at runtime by the operator
     // (POST /videos/mobile/delivery) - the emergency path back to Gumlet that
@@ -1434,6 +1480,11 @@ export class PlaybackService {
 
     if (!ticket) throw new AppException(ErrorCode.PLAYBACK_TICKET_EXPIRED);
 
+    if (ticket.delivery === 'redge' &&
+        (ticket.sessionId !== params.user.sessionId || ticket.deviceId !== params.user.deviceId || !params.user.deviceKey)) {
+      throw new AppException(ErrorCode.PLAYBACK_DENIED);
+    }
+
     if (ticket.status === PlaybackTicketStatus.REVOKED) {
       await this.releaseStreamSlot(params.user.id, params.user.sessionId);
       return {
@@ -1644,7 +1695,11 @@ export class PlaybackService {
       // verifying ends playback with the current grant, not with a half-rotation.
       // The pass is handed to mintTicket so the rotation verifies once, not three times.
       // An HLS grant has no DRM gate; its ladder is checked again by mintTicket.
-      const drmGate = ticket.delivery === 'hls' ? undefined : await this.assertStrictDrmGate(ticket.video);
+      const redgeAssetId = ticket.delivery === 'redge'
+        ? await this.requireRedgeAsset(ticket.videoId, ticket.maxHeight, ticket.redgeAssetId)
+        : undefined;
+      const drmGate = ticket.delivery === 'hls' || ticket.delivery === 'redge'
+        ? undefined : await this.assertStrictDrmGate(ticket.video);
 
       // The key system and delivery the ORIGINAL ticket was issued for. The
       // ticket row does not record them, and the heartbeat body does not carry
@@ -1681,6 +1736,7 @@ export class PlaybackService {
         delivery: delivery?.delivery,
         drmGate,
         stickyDelivery: ticket.delivery === 'hls' ? 'hls' : 'gumlet',
+        redgeAssetId,
       });
 
       return { ok: true, ticket: rotated };
@@ -1752,6 +1808,69 @@ export class PlaybackService {
       .catch(() => undefined);
 
     return { ok: true };
+  }
+
+  private async requireRedgeAsset(videoId: string, maxHeight: number | null, pinnedId?: string | null, sourceKey?: string | null): Promise<string> {
+    if (this.config.get<string>('REDGE_WIDEVINE_ENABLED') !== 'true' ||
+        !this.config.get<string>('REDGE_WIDEVINE_AUTH_CODE')?.trim() || pinnedId === null) {
+      throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
+    }
+    const asset = await this.prisma.redgeDashAsset.findFirst({
+      where: { videoId, ...(pinnedId ? { id: pinnedId } : {}), ...(sourceKey !== undefined ? { sourceKey } : {}), status: 'READY', publishedAt: { not: null } },
+      orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
+    });
+    if (!asset || !asset.heights.some((height) => (height === 480 || height === 720) && (maxHeight === null || height <= maxHeight)) ||
+        asset.objectPrefix !== `dash/${videoId}/${asset.id}` || !/^[a-z0-9]{1,16}$/.test(asset.rootId)) {
+      throw new AppException(ErrorCode.VIDEO_NOT_READY);
+    }
+    const root = this.config.get<string>(`REDGE_KEY_ROOT_${asset.rootId.toUpperCase()}`) ?? '';
+    if (!/^[A-Za-z0-9_-]{43}$/.test(root) || Buffer.from(root, 'base64url').toString('base64url') !== root) {
+      throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
+    }
+    return asset.id;
+  }
+
+  /** A license requires an active ticket. The media rotation handoff does not apply. */
+  async authorizeRedgeLicenseTicket(user: AuthenticatedUser, ticketId: string, videoId: string, purpose: 'license' | 'media' = 'license') {
+    if (user.role !== UserRole.STUDENT || user.status !== 'ACTIVE' || !user.sessionId || !user.deviceId || !user.deviceKey) {
+      throw new AppException(ErrorCode.PLAYBACK_DENIED);
+    }
+    const ticket = await this.prisma.playbackTicket.findFirst({
+      where: {
+        id: ticketId,
+        userId: user.id,
+        videoId,
+        sessionId: user.sessionId,
+        deviceId: user.deviceId,
+        delivery: 'redge',
+      },
+      include: {
+        session: { select: { status: true, expiresAt: true } },
+        device: { select: { status: true, deviceKey: true } },
+        redgeAsset: true,
+        rotatedTo: { select: { status: true, expiresAt: true, playId: true, redgeAssetId: true } },
+        lesson: {
+          include: { section: { select: { status: true, unlocksAt: true } } },
+        },
+        video: { select: { status: true, deletedAt: true, lessonLinks: { select: { lessonId: true } } } },
+      },
+    });
+    const now = Date.now();
+    const staleAfter = (this.cfg.heartbeatGrace + this.cfg.heartbeatInterval) * 1000;
+    const handoff = purpose === 'media' && ticket?.rotatedTo && this.inRotationHandoff(ticket) &&
+      ticket.rotatedTo.expiresAt.getTime() > now && ticket.rotatedTo.playId === ticket.playId &&
+      ticket.rotatedTo.redgeAssetId === ticket.redgeAssetId;
+    if (!ticket || (ticket.status !== PlaybackTicketStatus.ACTIVE && !handoff) || ticket.expiresAt.getTime() <= now ||
+        now - ticket.lastHeartbeatAt.getTime() > staleAfter || ticket.session?.status !== 'ACTIVE' ||
+        ticket.session.expiresAt.getTime() <= now || ticket.device?.status !== 'ACTIVE' ||
+        ticket.device.deviceKey !== user.deviceKey ||
+        ticket.lesson.deletedAt || ticket.lesson.courseId !== ticket.courseId ||
+        ticket.video.deletedAt || ticket.video.status === VideoStatus.ARCHIVED ||
+        !ticket.video.lessonLinks.some((link) => link.lessonId === ticket.lessonId)) {
+      throw new AppException(ErrorCode.PLAYBACK_DENIED);
+    }
+    await this.authorizeLessonForPlayback(user, videoId, ticket.lesson, { record: false });
+    return ticket;
   }
 
   /**

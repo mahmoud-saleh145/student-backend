@@ -36,7 +36,7 @@ let cached: { app: INestApplication; prisma: PrismaClient } | null = null;
  * exactly the class of bug these tests exist to catch — a route that forgot
  * its `@Roles` decorator, for instance.
  */
-export async function bootstrapTestApp() {
+export async function bootstrapTestApp(configure?: (app: INestApplication) => void) {
   if (cached) return cached;
 
   const moduleRef = await Test.createTestingModule({
@@ -55,6 +55,7 @@ export async function bootstrapTestApp() {
   app.useGlobalInterceptors(new ResponseInterceptor(app.get(Reflector)));
   app.useGlobalFilters(new AllExceptionsFilter(false));
 
+  configure?.(app);
   await app.init();
 
   // The app registers PrismaService (a PrismaClient subclass), not the
@@ -305,11 +306,12 @@ export async function login(
   app: INestApplication,
   phone: string,
   deviceKey = 'test-device-key',
+  platform: 'ios' | 'web' = 'ios',
 ) {
   const response = await http(app)
     .post(`${API}/auth/login`)
     .set('X-Device-Id', deviceKey)
-    .set('X-Device-Platform', 'ios')
+    .set('X-Device-Platform', platform)
     .send({ phone, password: TEST_PASSWORD })
     .expect(200);
 
@@ -322,7 +324,7 @@ export async function login(
     headers: {
       Authorization: `Bearer ${data.accessToken}`,
       'X-Device-Id': deviceKey,
-      'X-Device-Platform': 'ios',
+      'X-Device-Platform': platform,
     } as Record<string, string>,
   };
 }

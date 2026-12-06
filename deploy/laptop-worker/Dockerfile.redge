@@ -1,0 +1,7 @@
+ARG BACKEND_IMAGE=edu-worker:redge-release-base
+FROM ${BACKEND_IMAGE}
+USER root
+ADD --checksum=sha256:7a3cf35ad146fd7810b4ededab363c8a3e6121d1b2c8391f53863126186f9ee6 https://github.com/shaka-project/shaka-packager/releases/download/v3.9.3/packager-linux-x64 /usr/local/bin/packager
+RUN chmod 0755 /usr/local/bin/packager && /usr/local/bin/packager --version
+ENV REDGE_PACKAGER_PATH=/usr/local/bin/packager
+USER app
