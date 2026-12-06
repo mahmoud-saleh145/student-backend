@@ -61,20 +61,21 @@ export function selectProcessors(
   spec: string | undefined,
   pdfOptimizationEnabled = isPdfOptimizationEnabled(),
 ): Type<unknown>[] {
+  const redgeEnabled = process.env.REDGE_AUTO_PROCESS === 'true' || process.env.REDGE_MANUAL_PROCESS === 'true';
   const names = (spec ?? '')
     .split(',')
     .map((n) => n.trim())
     .filter(Boolean)
     // PDF optimization is opt-in: with the switch off its consumer is not
     // registered at all, so it adds no Redis polling, even when named here.
-    .filter((n) => (pdfOptimizationEnabled || n !== QUEUE_NAMES.documentOptimization) && (process.env.REDGE_AUTO_PROCESS === 'true' || n !== QUEUE_NAMES.redgeVideo));
+    .filter((n) => (pdfOptimizationEnabled || n !== QUEUE_NAMES.documentOptimization) && (redgeEnabled || n !== QUEUE_NAMES.redgeVideo));
   // Only naming the (disabled) document queue gives an idle worker; an empty
   // or separator-only value still means every queue, as before.
   const named = (spec ?? '').split(',').some((n) => n.trim() !== '');
   if (names.length === 0 && named) return [];
   if (names.length === 0) {
     return Object.entries(PROCESSOR_BY_QUEUE)
-      .filter(([queue]) => (pdfOptimizationEnabled || queue !== QUEUE_NAMES.documentOptimization) && (process.env.REDGE_AUTO_PROCESS === 'true' || queue !== QUEUE_NAMES.redgeVideo))
+      .filter(([queue]) => (pdfOptimizationEnabled || queue !== QUEUE_NAMES.documentOptimization) && (redgeEnabled || queue !== QUEUE_NAMES.redgeVideo))
       .map(([, processor]) => processor);
   }
   return names.map((name) => {

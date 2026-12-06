@@ -27,7 +27,8 @@ export class RedgeVideoProcessor extends WorkerHost {
 
   async process(job: Job<RedgeJob>) {
     const { generationId, retryNumber = 0 } = job.data;
-    if (this.config.get('REDGE_AUTO_PROCESS') !== 'true' || !/^[\da-f]{64}$/.test(generationId) || (!Number.isSafeInteger(retryNumber) || retryNumber < 0 || job.id !== redgeJobId(generationId, retryNumber))) {
+    const enabled = this.config.get('REDGE_AUTO_PROCESS') === 'true' || this.config.get('REDGE_MANUAL_PROCESS') === 'true';
+    if (!enabled || !/^[\da-f]{64}$/.test(generationId) || (!Number.isSafeInteger(retryNumber) || retryNumber < 0 || job.id !== redgeJobId(generationId, retryNumber))) {
       throw new UnrecoverableError('Redge worker is disabled or its intent is invalid');
     }
     const asset = await this.prisma.redgeDashAsset.findUnique({

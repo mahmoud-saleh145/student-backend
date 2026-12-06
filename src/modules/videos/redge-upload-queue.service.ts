@@ -24,19 +24,24 @@ export class RedgeUploadQueue {
     @InjectQueue(QUEUE_NAMES.redgeVideo) private readonly queue: Queue<RedgeJob>,
   ) {}
 
-  isEnabled(): boolean {
-    return this.config.get('REDGE_AUTO_PROCESS') === 'true';
+  isManualEnabled(): boolean {
+    return this.config.get('REDGE_MANUAL_PROCESS') === 'true';
+  }
+
+  private isProcessingEnabled(): boolean {
+    return this.isManualEnabled() || this.config.get('REDGE_AUTO_PROCESS') === 'true';
   }
 
   canCreateExclusiveUpload(): boolean {
-    return this.isEnabled() &&
+    return this.config.get('REDGE_AUTO_PROCESS') === 'true' &&
       this.config.get('REDGE_EXCLUSIVE_NEW_UPLOADS') === 'true' &&
       this.config.get('REDGE_WIDEVINE_ENABLED') === 'true' &&
       this.config.get('REDGE_ROLLOUT_READY') === 'true';
   }
 
-  async record(video: { id: string; sourceKey: string | null }, accepting: boolean) {
-    if (!video.sourceKey || this.config.get('REDGE_AUTO_PROCESS') !== 'true') return;
+  async record(video: { id: string; sourceKey: string | null }, accepting: boolean, trigger: 'upload' | 'manual' = 'upload') {
+    const enabled = trigger === 'manual' ? this.isManualEnabled() : this.config.get('REDGE_AUTO_PROCESS') === 'true';
+    if (!video.sourceKey || !enabled) return;
     const rootId = 'r1';
     const id = createHash('sha256').update(JSON.stringify([video.id, video.sourceKey, rootId])).digest('hex');
     try {
@@ -56,7 +61,7 @@ export class RedgeUploadQueue {
   }
 
   async status(video: { id: string; sourceKey: string | null }) {
-    if (!video.sourceKey || this.config.get('REDGE_AUTO_PROCESS') !== 'true') return undefined;
+    if (!video.sourceKey || !this.isProcessingEnabled()) return undefined;
     return this.prisma.redgeDashAsset.findFirst({
       where: { videoId: video.id, sourceKey: video.sourceKey },
       select: { id: true, status: true, publishedAt: true, retryNumber: true },
@@ -83,7 +88,7 @@ export class RedgeUploadQueue {
   }
 
   async reconcile(): Promise<void> {
-    if (this.config.get('REDGE_AUTO_PROCESS') !== 'true') return;
+    if (!this.isProcessingEnabled()) return;
     const rows = await this.prisma.redgeDashAsset.findMany({
       where: { sourceKey: { not: null }, status: { in: ['QUEUED', 'PROCESSING'] } },
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }], take: 50, select: { id: true, retryNumber: true },

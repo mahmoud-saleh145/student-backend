@@ -26,6 +26,8 @@ import {
   Min,
 } from 'class-validator';
 
+import { AuditAction } from '@prisma/client';
+import { Audit } from '../../common/decorators/audit.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AdminOnly, StaffOnly } from '../../common/decorators/roles.decorator';
 import type { AuthenticatedUser } from '../../common/types/request-context';
@@ -176,6 +178,7 @@ export class VideosController {
 
   @Post('courses/:courseId/redge/process')
   @AdminOnly()
+  @Audit({ action: AuditAction.UPDATE, entity: 'redge_processing', idParam: 'courseId' })
   @Throttle({ default: { ttl: 60_000, limit: 6 } })
   scheduleSelectedRedgeVideos(@Param('courseId') courseId: string, @Body() dto: ProcessSelectedRedgeVideosDto) {
     return this.videos.scheduleSelectedRedgeVideos(courseId, dto.videoIds, dto.retryFailed);

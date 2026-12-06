@@ -238,11 +238,15 @@ export class VideosService {
 
   private readonly announcer: NewVideoAnnouncer;
 
+  private redgeCourseScope(courseId: string) {
+    return { OR: [{ courseId }, { lessonLinks: { some: { lesson: { courseId, deletedAt: null } } } }] };
+  }
+
   async redgeCourseStatuses(courseId: string) {
-    const enabled = this.redgeUploads?.isEnabled() === true;
+    const enabled = this.redgeUploads?.isManualEnabled() === true;
     if (!enabled) return { enabled, videos: [] };
     const videos = await this.prisma.video.findMany({
-      where: { courseId, deletedAt: null, status: { notIn: [VideoStatus.ARCHIVED, VideoStatus.UPLOADING] } },
+      where: { ...this.redgeCourseScope(courseId), deletedAt: null, status: { notIn: [VideoStatus.ARCHIVED, VideoStatus.UPLOADING] } },
       select: {
         id: true, sourceKey: true,
         redgeAssets: { select: { sourceKey: true, status: true, updatedAt: true, publishedAt: true },
@@ -262,10 +266,10 @@ export class VideosService {
     if (!identifier.test(courseId) || !ids.length || ids.length > 10 || ids.some((id) => !identifier.test(id))) {
       throw new AppException(ErrorCode.VALIDATION_ERROR);
     }
-    if (!this.redgeUploads?.isEnabled()) throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
+    if (!this.redgeUploads?.isManualEnabled()) throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
 
     const videos = await this.prisma.video.findMany({
-      where: { id: { in: ids }, courseId, deletedAt: null, status: { notIn: [VideoStatus.ARCHIVED, VideoStatus.UPLOADING] } },
+      where: { id: { in: ids }, ...this.redgeCourseScope(courseId), deletedAt: null, status: { notIn: [VideoStatus.ARCHIVED, VideoStatus.UPLOADING] } },
       select: { id: true, sourceKey: true },
     });
     if (videos.length !== ids.length) throw new AppException(ErrorCode.NOT_FOUND);
@@ -284,7 +288,7 @@ export class VideosService {
       }
       const status = current
         ? await this.redgeUploads.retryFailed({ id: current.id, retryNumber: current.retryNumber, sourceKey: video.sourceKey })
-        : retryFailed ? 'NOT_PROCESSED' : await this.redgeUploads.record(video, true);
+        : retryFailed ? 'NOT_PROCESSED' : await this.redgeUploads.record(video, true, 'manual');
       results.push({ videoId, status: status ?? 'SCHEDULING_UNAVAILABLE' });
     }
     return { results };
