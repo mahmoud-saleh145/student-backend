@@ -10,7 +10,11 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+import { Throttle } from '@nestjs/throttler';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsBoolean,
   IsIn,
   IsInt,
@@ -30,6 +34,19 @@ import { MAX_SOURCE_BYTES, VideosService } from './videos.service';
 import { GumletIngestService } from './gumlet-ingest.service';
 import { DrmVerificationService } from '../playback/drm-verification.service';
 import { LessonVideoService } from './lesson-video.service';
+
+class ProcessSelectedRedgeVideosDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  @MaxLength(64, { each: true })
+  videoIds!: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  retryFailed?: boolean;
+}
 
 class InitUploadDto {
   @IsString() @MaxLength(32) lessonId!: string;
@@ -150,6 +167,19 @@ export class VideosController {
     private readonly drmVerification: DrmVerificationService,
     private readonly lessonVideos: LessonVideoService,
   ) {}
+
+  @Get('courses/:courseId/redge/status')
+  @AdminOnly()
+  redgeCourseStatuses(@Param('courseId') courseId: string) {
+    return this.videos.redgeCourseStatuses(courseId);
+  }
+
+  @Post('courses/:courseId/redge/process')
+  @AdminOnly()
+  @Throttle({ default: { ttl: 60_000, limit: 6 } })
+  scheduleSelectedRedgeVideos(@Param('courseId') courseId: string, @Body() dto: ProcessSelectedRedgeVideosDto) {
+    return this.videos.scheduleSelectedRedgeVideos(courseId, dto.videoIds, dto.retryFailed);
+  }
 
   @Post('uploads/init')
   @StaffOnly()

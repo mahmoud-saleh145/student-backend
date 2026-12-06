@@ -312,3 +312,45 @@ describe('Worker delivery — concurrent requests on one ticket', () => {
     expect(apiFetch.mock.calls.length).toBeGreaterThanOrEqual(1);
   });
 });
+
+it('serves isolated DASH ranges only for an approved live ticket and keeps OPTIONS separate', async () => {
+  const id = 'b50c9f92-0ae6-4fb5-bc4f-c795e96bdc3f';
+  const key = 'dash/video/generation/video-480.mp4';
+  const target = 'uploads/redge-verification/' + id + '/' + key;
+  const e = { ...env(), MEDIA: r2({ [target]: BYTES }), REDGE_TEST_RUN_ID: id, EDGE_LIVENESS_SECRET: 'fixture-secret' };
+  const url = await sign({ objectKey: key, tid: 'ticket' });
+  expect((await hit(url, { method: 'OPTIONS' }, e)).status).toBe(204);
+  expect((await hit(url, { method: 'OPTIONS', headers: { Origin: 'https://foreign.test' } }, e)).status).toBe(405);
+  expect(e.MEDIA.get).not.toHaveBeenCalled();
+  const partial = await hit(url, { headers: { Range: 'bytes=0-9' } }, e);
+  expect(partial.status).toBe(206);
+  expect(partial.headers.get('content-range')).toBe('bytes 0-9/1000');
+  expect(partial.headers.get('access-control-allow-origin')).toBe(WEB);
+  expect((await hit(url, { method: 'HEAD' }, e)).status).toBe(200);
+  const forged = new URL(url);
+  forged.searchParams.set('uid', 'another-student');
+  expect((await hit(forged.href, {}, e)).status).toBe(403);
+  const withoutSecret = { ...e, EDGE_LIVENESS_SECRET: '' };
+  expect((await hit(url, {}, withoutSecret)).status).toBe(503);
+  apiFetch.mockResolvedValue(new Response('{"live":false}'));
+  expect((await hit(url, {}, e)).status).toBe(403);
+  expect((await hit(await sign({ objectKey: key, tid: 'ticket', ttl: -1 }), {}, e)).status).toBe(403);
+  expect((await hit(await sign({ objectKey: target, tid: 'ticket' }), {}, e)).status).toBe(403);
+});
+
+it('sends production DASH verification as a signed POST with no identifiers in the URL', async () => {
+  const key = 'dash/video/generation/video-480.mp4';
+  const e = { ...env(), MEDIA: r2({ [key]: BYTES }), EDGE_LIVENESS_SECRET: 'fixture-secret' };
+  const url = await sign({ objectKey: key, tid: 'ticket' });
+  apiFetch.mockResolvedValue(new Response('{"live":false}'));
+  expect((await hit(url, {}, e)).status).toBe(403);
+  expect(e.MEDIA.get).not.toHaveBeenCalled();
+  const [target, init] = apiFetch.mock.calls[0];
+  expect(new URL(String(target)).pathname).toBe('/api/v1/playback/redge/edge-state');
+  expect(new URL(String(target)).search).toBe('');
+  expect(init.method).toBe('POST');
+  expect(init.headers['x-redge-proof']).toMatch(/^[\w-]{43}$/);
+  const fields = new URLSearchParams(JSON.parse(init.body).query);
+  expect(fields.get('ticket')).toBe('ticket');
+  expect(fields.get('generation')).toBe('generation');
+});

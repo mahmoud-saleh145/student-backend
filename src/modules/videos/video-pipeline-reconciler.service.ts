@@ -1,3 +1,4 @@
+import { RedgeUploadQueue } from './redge-upload-queue.service';
 import { Injectable, Logger, Optional, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
 
 import { describeDatabaseError, isTransientDatabaseError } from '../../database/transient-db-error';
@@ -81,6 +82,7 @@ export class VideoPipelineReconciler implements OnApplicationBootstrap, OnModule
     private readonly videos: VideosService,
     // The same pass also retries owed "new video" announcements.
     @Optional() private readonly announcer?: NewVideoAnnouncer,
+    @Optional() private readonly redgeUploads?: RedgeUploadQueue,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -119,6 +121,7 @@ export class VideoPipelineReconciler implements OnApplicationBootstrap, OnModule
     this.running = true;
     this.lastScanAt = Date.now();
     try {
+      await this.redgeUploads?.reconcile().catch(() => this.logger.warn('Redge intent reconciliation failed'));
       return await this.videos.reconcilePendingIntents();
     } catch (error) {
       // A database blip is routine and says nothing about the videos; the next

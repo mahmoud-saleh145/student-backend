@@ -1710,6 +1710,7 @@ model Video {
   lessonLinks LessonVideo[]
   course     Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
   renditions VideoRendition[]
+  redgeAssets RedgeDashAsset[]
   captions   CaptionTrack[]
   tickets    PlaybackTicket[]
   plays      VideoPlay[]
@@ -2364,6 +2365,34 @@ model VideoPlayAllowance {
   @@map("video_play_allowances")
 }
 
+enum RedgeDashStatus {
+  QUEUED
+  PROCESSING
+  READY
+  FAILED
+}
+
+/// An immutable DASH output generation once verified and published.
+model RedgeDashAsset {
+  id          String          @id @default(cuid())
+  videoId     String
+  sourceKey   String?
+  rootId      String
+  status      RedgeDashStatus @default(QUEUED)
+  retryNumber Int             @default(0)
+  objectPrefix String         @unique
+  heights     Int[]
+  publishedAt DateTime?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  video   Video            @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  tickets PlaybackTicket[]
+
+  @@index([videoId, status, publishedAt])
+  @@map("redge_dash_assets")
+}
+
 model PlaybackTicket {
   id        String               @id @default(cuid())
   userId    String
@@ -2407,6 +2436,8 @@ model PlaybackTicket {
   /// endpoints serve `hls` grants only, so a Gumlet ticket can never be used to
   /// pull the unencrypted-at-rest ladder.
   delivery String @default("gumlet")
+  redgeAssetId String?
+  redgeAsset RedgeDashAsset? @relation(fields: [redgeAssetId], references: [id], onDelete: SetNull)
 
   user        User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   video       Video           @relation(fields: [videoId], references: [id], onDelete: Cascade)

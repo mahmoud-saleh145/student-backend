@@ -247,6 +247,19 @@ export class EnvironmentVariables {
    * itself, as before.
    */
   @toBool() @IsBoolean() @IsOptional() GUMLET_MONITOR_ENABLED?: boolean;
+
+  // Redge switches stay opt-in and retain their literal string form.
+  @IsOptional() @IsIn(['true', 'false']) REDGE_AUTO_PROCESS?: 'true' | 'false';
+  @IsOptional() @IsIn(['true', 'false']) REDGE_WIDEVINE_ENABLED?: 'true' | 'false';
+  @IsOptional() @IsIn(['true', 'false']) REDGE_ROLLOUT_READY?: 'true' | 'false';
+  @IsOptional() @IsIn(['true', 'false']) REDGE_EXCLUSIVE_NEW_UPLOADS?: 'true' | 'false';
+  @IsOptional() @IsString() REDGE_ROLLOUT_VIDEO_IDS?: string;
+  @IsOptional() @IsString() REDGE_ROLLOUT_EXCLUDED_VIDEO_IDS?: string;
+  @IsOptional() @IsString() REDGE_WIDEVINE_AUTH_CODE?: string;
+  @IsOptional() @IsString() REDGE_KEY_ROOT_R1?: string;
+  @IsOptional() @IsString() REDGE_PACKAGER_PATH?: string;
+  @IsOptional() @IsString() REDGE_LOCAL_REQUEST_BUDGET_DIR?: string;
+  @IsOptional() @IsString() REDGE_LOCAL_REQUEST_LIMIT?: string;
   /**
    * Longest gap between two monitor scans (seconds; default 600, minimum 60,
    * 0 turns the monitor off). See gumlet-status-monitor.service.ts.

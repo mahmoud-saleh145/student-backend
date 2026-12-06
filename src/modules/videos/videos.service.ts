@@ -1,3 +1,5 @@
+import { QueueTimeoutError, withinQueueTimeout } from './video-queue-timeout';
+import { RedgeUploadQueue } from './redge-upload-queue.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -82,23 +84,7 @@ import {
  * returns. Every job this file adds with a bound has a deterministic id, so a
  * late delivery is the same job, not a second one.
  */
-export const QUEUE_OPERATION_TIMEOUT_MS = 5_000;
-
-/** A queue operation exceeded QUEUE_OPERATION_TIMEOUT_MS. */
-export class QueueTimeoutError extends Error {
-  override readonly name = 'QueueTimeoutError';
-}
-
-export function withinQueueTimeout<T>(work: Promise<T>, what: string, ms = QUEUE_OPERATION_TIMEOUT_MS): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new QueueTimeoutError(`${what} did not answer within ${ms} ms`)), ms);
-  });
-  // The abandoned operation may reject later; that must not become an
-  // unhandled rejection.
-  work.catch(() => undefined);
-  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
-}
+export { QUEUE_OPERATION_TIMEOUT_MS, QueueTimeoutError, withinQueueTimeout } from './video-queue-timeout';
 
 /**
  * A mobile row is PROCESSING but its job is no longer in the queue. After this
@@ -243,6 +229,7 @@ export class VideosService {
      * equivalent is built from the collaborators this service already holds.
      */
     @Optional() announcer?: NewVideoAnnouncer,
+    @Optional() private readonly redgeUploads?: RedgeUploadQueue,
   ) {
     this.cfg = config.getOrThrow<VideoConfig>('video');
     this.announcer =
@@ -250,6 +237,59 @@ export class VideosService {
   }
 
   private readonly announcer: NewVideoAnnouncer;
+
+  async redgeCourseStatuses(courseId: string) {
+    const enabled = this.redgeUploads?.isEnabled() === true;
+    if (!enabled) return { enabled, videos: [] };
+    const videos = await this.prisma.video.findMany({
+      where: { courseId, deletedAt: null, status: { notIn: [VideoStatus.ARCHIVED, VideoStatus.UPLOADING] } },
+      select: {
+        id: true, sourceKey: true,
+        redgeAssets: { select: { sourceKey: true, status: true, updatedAt: true, publishedAt: true },
+          orderBy: { updatedAt: 'desc' } },
+      },
+    });
+    return { enabled, videos: videos.map((video) => {
+      const current = video.redgeAssets.find((asset) => asset.sourceKey === video.sourceKey);
+      return { videoId: video.id, status: current?.status ?? (video.sourceKey ? 'NOT_PROCESSED' : 'MISSING_SOURCE'),
+        updatedAt: current?.updatedAt ?? null, publishedAt: current?.publishedAt ?? null };
+    }) };
+  }
+
+  async scheduleSelectedRedgeVideos(courseId: string, requestedIds: string[], retryFailed = false) {
+    const ids = [...new Set(requestedIds)];
+    const identifier = /^[a-zA-Z0-9_-]{1,64}$/;
+    if (!identifier.test(courseId) || !ids.length || ids.length > 10 || ids.some((id) => !identifier.test(id))) {
+      throw new AppException(ErrorCode.VALIDATION_ERROR);
+    }
+    if (!this.redgeUploads?.isEnabled()) throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
+
+    const videos = await this.prisma.video.findMany({
+      where: { id: { in: ids }, courseId, deletedAt: null, status: { notIn: [VideoStatus.ARCHIVED, VideoStatus.UPLOADING] } },
+      select: { id: true, sourceKey: true },
+    });
+    if (videos.length !== ids.length) throw new AppException(ErrorCode.NOT_FOUND);
+    const byId = new Map(videos.map((video) => [video.id, video]));
+    const results = [];
+    for (const videoId of ids) {
+      const video = byId.get(videoId)!;
+      const current = await this.redgeUploads.status(video);
+      if (current && (!retryFailed || current.status !== 'FAILED')) {
+        results.push({ videoId, status: current.status });
+        continue;
+      }
+      if (!video.sourceKey || !(await this.storage.objectSizeStrict('uploads', video.sourceKey))) {
+        results.push({ videoId, status: 'MISSING_SOURCE' });
+        continue;
+      }
+      const status = current
+        ? await this.redgeUploads.retryFailed({ id: current.id, retryNumber: current.retryNumber, sourceKey: video.sourceKey })
+        : retryFailed ? 'NOT_PROCESSED' : await this.redgeUploads.record(video, true);
+      results.push({ videoId, status: status ?? 'SCHEDULING_UNAVAILABLE' });
+    }
+    return { results };
+  }
+
 
   // ---------------------------------------------------------------------------
   // Upload
@@ -402,7 +442,11 @@ export class VideosService {
     // Resolved BEFORE any write, so a misconfigured Gumlet deployment fails the
     // upload closed and leaves the existing row untouched, instead of replacing
     // a working lesson with an unprotected one.
-    const requestedProvider = this.resolveNewVideoProvider();
+    const redgeNewUpload = !lesson.video &&
+      this.redgeUploads?.canCreateExclusiveUpload() === true &&
+      Boolean(this.mobileQueue) && this.cfg.mobile?.delivery === 'hls' &&
+      this.cfg.mobile.autoProcess !== false;
+    const requestedProvider = redgeNewUpload ? 'redge' : this.resolveNewVideoProvider();
 
     // The video row and its owner attachment are written in ONE transaction:
     // a video committed without its lesson_videos row is unplayable (the ticket
@@ -666,6 +710,32 @@ export class VideosService {
       },
     });
 
+    if (video.drmProvider === 'redge' && video.status !== VideoStatus.ARCHIVED) {
+      // The provider is persisted at init, so completion retries stay on the
+      // same pipeline even if the opt-in is subsequently switched off.
+      const accepting = video.status === VideoStatus.UPLOADING;
+      const mobile = await this.settleMobileIntentOnComplete(video, { accepting }, actor.id);
+      const redgeStatus = await this.redgeUploads?.record(video, accepting);
+      if (!redgeStatus) throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
+      if (accepting) {
+        await this.prisma.video.updateMany({
+          where: { id: videoId, drmProvider: 'redge', sourceKey: video.sourceKey, status: VideoStatus.UPLOADING },
+          data: { status: redgeStatus },
+        });
+      }
+      return {
+        videoId,
+        status: redgeStatus,
+        jobId: null,
+        sourceSizeBytes: size,
+        upload: { state: 'VERIFIED' as const, sizeBytes: size },
+        gumlet: { queued: false },
+        mobile,
+        redge: { status: redgeStatus },
+        ...(await this.workerStatus(video.drmProvider)),
+      };
+    }
+
     // Already in the pipeline. A second job would process the same source
     // twice and race the first one to write the output - so the existing job
     // is reported instead. The one case that still needs work is a job that
@@ -683,6 +753,7 @@ export class VideosService {
         );
         // An intent this video already has is made sure of; none is created.
         const mobile = await this.settleMobileIntentOnComplete(video, { accepting: false }, actor.id);
+        const redgeStatus = await this.redgeUploads?.record(video, false);
         return {
           videoId,
           status: video.status,
@@ -692,6 +763,7 @@ export class VideosService {
           upload: { state: 'VERIFIED' as const, sizeBytes: size },
           gumlet: { queued: presence === 'live' },
           mobile,
+          ...(redgeStatus ? { redge: { status: redgeStatus } } : {}),
           ...(await this.workerStatus(video.drmProvider)),
         };
       }
@@ -705,6 +777,7 @@ export class VideosService {
     // it again would transcode a finished lecture for nothing.
     if (video.status === VideoStatus.READY || video.status === VideoStatus.ARCHIVED) {
       const mobile = await this.settleMobileIntentOnComplete(video, { accepting: false }, actor.id);
+      const redgeStatus = await this.redgeUploads?.record(video, false);
       return {
         videoId,
         status: video.status,
@@ -714,6 +787,7 @@ export class VideosService {
         upload: { state: 'VERIFIED' as const, sizeBytes: size },
         gumlet: { queued: true },
         mobile,
+        ...(redgeStatus ? { redge: { status: redgeStatus } } : {}),
         ...(await this.workerStatus(video.drmProvider)),
       };
     }
@@ -729,6 +803,7 @@ export class VideosService {
     // had succeeded.
     // -------------------------------------------------------------------------
     const mobile = await this.settleMobileIntentOnComplete(video, { accepting: true }, actor.id);
+    const redgeStatus = await this.redgeUploads?.record(video, true);
 
     // The confirmed file is the one that stays. Anything an earlier attempt
     // left behind is removed, so a retried upload does not accumulate
@@ -788,6 +863,7 @@ export class VideosService {
       upload: { state: 'VERIFIED' as const, sizeBytes: size },
       gumlet: { queued: web.queued },
       mobile,
+      ...(redgeStatus ? { redge: { status: redgeStatus } } : {}),
       ...(await this.workerStatus(video.drmProvider)),
     };
   }
@@ -856,6 +932,11 @@ export class VideosService {
     requestedById?: string,
     options: { onlyIfUndelivered?: boolean } = {},
   ): Promise<{ jobId: string | null; queued: boolean; delivered?: boolean }> {
+    const current = await this.prisma.video.findFirst({
+      where: { id: video.id, sourceKey: video.sourceKey },
+      select: { drmProvider: true },
+    });
+    if (current?.drmProvider === 'redge') return { jobId: null, queued: false, delivered: true };
     const jobId = uploadTranscodeJobIdFor(video.id, video.sourceKey);
 
     if (options.onlyIfUndelivered) {
@@ -2745,7 +2826,9 @@ export class VideosService {
     const mobileRetryAllowed = mobileRetryable && (await this.mobileRetryVerdictFor(actor)).allowed;
     const mobileAutomatic = Boolean(this.mobileQueue) && this.cfg.mobile?.autoProcess !== false;
 
+    const redge = await this.redgeUploads?.status(video);
     return {
+      ...(redge ? { redge } : {}),
       id: video.id,
       lessonId: video.lessonId,
       courseId: video.courseId,

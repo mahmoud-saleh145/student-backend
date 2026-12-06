@@ -1,0 +1,91 @@
+import { RedgeUploadQueue } from '../../src/modules/videos/redge-upload-queue.service';
+import { VideosService } from '../../src/modules/videos/videos.service';
+import { VideosController } from '../../src/modules/videos/videos.controller';
+import { ROLES_KEY } from '../../src/common/decorators/roles.decorator';
+
+describe('manual Redge scheduling', () => {
+  function setup() {
+    const findMany = jest.fn().mockResolvedValue([{ id: 'ready', sourceKey: 'source-a' }, { id: 'pending', sourceKey: 'source-b' }]);
+    const status = jest.fn().mockResolvedValueOnce({ status: 'READY' }).mockResolvedValue(null);
+    const record = jest.fn().mockResolvedValue('QUEUED');
+    const objectSizeStrict = jest.fn().mockResolvedValue(100);
+    const service = Object.assign(Object.create(VideosService.prototype), {
+      prisma: { video: { findMany } }, storage: { objectSizeStrict },
+      redgeUploads: { isEnabled: () => true, status, record },
+    });
+    return { service, findMany, status, record, objectSizeStrict };
+  }
+
+  it('limits the route to administrators', () => {
+    expect(Reflect.getMetadata(ROLES_KEY, VideosController.prototype.scheduleSelectedRedgeVideos))
+      .toEqual(expect.arrayContaining(['ADMIN', 'MASTER']));
+    expect(Reflect.getMetadata(ROLES_KEY, VideosController.prototype.scheduleSelectedRedgeVideos))
+      .not.toContain('TEACHER');
+  });
+
+  it('deduplicates a selection and never reprocesses a READY video', async () => {
+    const { service, record, objectSizeStrict } = setup();
+    await expect(service.scheduleSelectedRedgeVideos('course', ['ready', 'ready', 'pending'])).resolves.toEqual({
+      results: [{ videoId: 'ready', status: 'READY' }, { videoId: 'pending', status: 'QUEUED' }],
+    });
+    expect(objectSizeStrict).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects the whole selection before enqueueing if a video is out of scope', async () => {
+    const { service, findMany, record } = setup();
+    findMany.mockResolvedValueOnce([]);
+    await expect(service.scheduleSelectedRedgeVideos('course', ['other'])).rejects.toThrow();
+    expect(record).not.toHaveBeenCalled();
+  });
+});
+
+describe('manual Redge retry intents', () => {
+  const failed = { id: 'generation', sourceKey: 'original', retryNumber: 0 };
+
+  it('schedules only one retry even when two administrators retry the same failure', async () => {
+    const updateMany = jest.fn().mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    const findUnique = jest.fn().mockResolvedValue({ status: 'QUEUED' });
+    const add = jest.fn().mockResolvedValue({});
+    const service = Object.assign(Object.create(RedgeUploadQueue.prototype), {
+      prisma: { redgeDashAsset: { updateMany, findUnique } }, queue: { add },
+    });
+    await expect(Promise.all([service.retryFailed(failed), service.retryFailed(failed)])).resolves.toEqual(['QUEUED', 'QUEUED']);
+    expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ status: 'FAILED', retryNumber: 0, sourceKey: 'original' }),
+      data: { status: 'QUEUED', retryNumber: 1 },
+    }));
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledWith('redge-dash', { generationId: 'generation', retryNumber: 1 },
+      expect.objectContaining({ jobId: 'generation-retry-1' }));
+  });
+
+  it('reconciles the current retry job rather than the original failed job', async () => {
+    const getJob = jest.fn().mockResolvedValue(null);
+    const add = jest.fn().mockResolvedValue({});
+    const findMany = jest.fn().mockResolvedValue([{ id: 'generation', retryNumber: 1 }]);
+    const service = Object.assign(Object.create(RedgeUploadQueue.prototype), {
+      config: { get: () => 'true' }, prisma: { redgeDashAsset: { findMany } }, queue: { getJob, add },
+    });
+    await service.reconcile();
+    expect(getJob).toHaveBeenCalledWith('generation-retry-1');
+    expect(add).toHaveBeenCalledWith('redge-dash', { generationId: 'generation', retryNumber: 1 },
+      expect.objectContaining({ jobId: 'generation-retry-1' }));
+  });
+});
+
+describe('exclusive Redge uploads', () => {
+  it('requires explicit opt-in, auto processing, Widevine, and verified-ready routing', () => {
+    const fields = {
+      REDGE_EXCLUSIVE_NEW_UPLOADS: 'true', REDGE_AUTO_PROCESS: 'true',
+      REDGE_WIDEVINE_ENABLED: 'true', REDGE_ROLLOUT_READY: 'true',
+    };
+    const service = new RedgeUploadQueue(null as never, { get: (key: keyof typeof fields) => fields[key] } as never, null as never);
+    expect(service.canCreateExclusiveUpload()).toBe(true);
+    for (const field of Object.keys(fields) as Array<keyof typeof fields>) {
+      fields[field] = 'false';
+      expect(service.canCreateExclusiveUpload()).toBe(false);
+      fields[field] = 'true';
+    }
+  });
+});

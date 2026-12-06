@@ -32,8 +32,9 @@ const MAX = 200 * MB;
 /** The exact size from the production incident. */
 const THE_FILE_THAT_FAILED = 9_265_916;
 
+const DASHBOARD_ROOT = process.env.TEST_DASHBOARD_ROOT ?? join(__dirname, '../../../edu-dashboard');
 function dashboardSource(relative: string): string {
-  return readFileSync(join(__dirname, '../../../edu-dashboard', relative), 'utf8');
+  return readFileSync(join(DASHBOARD_ROOT, relative), 'utf8');
 }
 
 describe('the size that actually failed in production', () => {
@@ -208,7 +209,7 @@ describe('the dead Function routes', () => {
     (route) => {
       // They still exist and still stream, so a future caller could walk back
       // into the 413. This asserts nothing in src/ points at them any more.
-      const root = join(__dirname, '../../../edu-dashboard', 'src');
+      const root = join(DASHBOARD_ROOT, 'src');
       const callers: string[] = [];
 
       const walk = (dir: string) => {

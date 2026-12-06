@@ -552,6 +552,25 @@ export class StorageService {
     return getSignedUrl(this.client, command, { expiresIn: params.expiresIn ?? 300 });
   }
 
+  async getObjectRange(bucket: Bucket, objectKey: string, range: string) {
+    const response = await this.client.send(new GetObjectCommand({
+      Bucket: this.bucketName(bucket), Key: objectKey, Range: range,
+    }));
+    const requested = /^bytes=(\d+)-(\d+)$/.exec(range);
+    const returned = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.ContentRange ?? '');
+    const start = Number(returned?.[1]);
+    const end = Number(returned?.[2]);
+    const length = end - start + 1;
+    if (!requested || !returned || !response.Body || start !== Number(requested[1]) ||
+        end > Number(requested[2]) || end >= Number(returned[3]) ||
+        length < 1 || length > 32 * 1024 * 1024 || response.ContentLength !== length) {
+      (response.Body as Readable | undefined)?.destroy();
+      throw new AppException(ErrorCode.STORAGE_UNAVAILABLE);
+    }
+    const body = Buffer.from(await response.Body.transformToByteArray());
+    if (body.length !== length) throw new AppException(ErrorCode.STORAGE_UNAVAILABLE);
+    return { body, contentRange: response.ContentRange! };
+  }
   async getObjectBuffer(bucket: Bucket, objectKey: string): Promise<Buffer> {
     const response = await this.client.send(
       new GetObjectCommand({ Bucket: this.bucketName(bucket), Key: objectKey }),
