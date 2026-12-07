@@ -333,3 +333,85 @@ describe('device binding is preserved for protected material', () => {
     });
   });
 });
+describe('the probe answers inside the media Worker budget', () => {
+  // The Worker gives an attachment probe two seconds, then fails OPEN. Run one
+  // after another, these reads took longer than that on the production
+  // database, so the Worker never saw an answer and no revocation was ever
+  // enforced for a lecture PDF.
+  it('issues every lookup after the attachment row at once', async () => {
+    const t = build({ allowedSectionIds: ['sec_1'] });
+    const started: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const held = <T>(name: string, value: T) =>
+      jest.fn(async () => {
+        started.push(name);
+        await gate;
+        return value;
+      });
+
+    t.prisma.lesson.findUnique = held('lesson', {
+      status: 'PUBLISHED',
+      sectionId: 'sec_1',
+      section: { status: 'PUBLISHED' },
+    });
+    t.prisma.session.count = held('sessions', 1);
+    t.prisma.device.count = held('devices', 1);
+    const access = (t.service as unknown as { access: Record<string, jest.Mock> }).access;
+    access.resolve = held('resolve', { canAccessContent: true });
+    access.allowedSectionIds = held('allowed', ['sec_1']);
+
+    const answer = live(t);
+    // Let the attachment read finish and the next step start, without
+    // releasing anything that step is waiting on.
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(started.sort()).toEqual(['allowed', 'devices', 'lesson', 'resolve', 'sessions']);
+
+    release();
+    expect(await answer).toEqual({ live: true });
+  });
+
+  it('reads the lesson once for both its status and its section', async () => {
+    const t = build({ allowedSectionIds: ['sec_1'] });
+    await live(t);
+    expect(t.prisma.lesson.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses a section-scoped row's own section over its lesson's", async () => {
+    const t = build({
+      attachment: {
+        id: 'x',
+        courseId: 'crs_1',
+        lessonId: 'les_1',
+        sectionId: 'sec_2',
+        isPreview: false,
+        isProtected: true,
+        deletedAt: null,
+      },
+      lesson: { status: 'PUBLISHED', sectionId: 'sec_1', section: { status: 'DRAFT' } },
+      section: { status: 'PUBLISHED' },
+      allowedSectionIds: ['sec_2'],
+    });
+    expect(await live(t)).toEqual({ live: true });
+  });
+
+  it('skips the entitlement lookups for a preview document', async () => {
+    const t = build({
+      attachment: {
+        id: 'x',
+        courseId: 'crs_1',
+        lessonId: 'les_1',
+        sectionId: null,
+        isPreview: true,
+        isProtected: false,
+        deletedAt: null,
+      },
+    });
+    const access = (t.service as unknown as { access: Record<string, jest.Mock> }).access;
+    expect(await live(t)).toEqual({ live: true });
+    expect(access.resolve).not.toHaveBeenCalled();
+    expect(access.allowedSectionIds).not.toHaveBeenCalled();
+  });
+});
