@@ -364,6 +364,12 @@ async function main(argv) {
     probe(process.env.MONITOR_WORKER_URL || 'https://edu-media-gate.startuppp3.workers.dev/hls/monitor-probe'),
     probe(process.env.MONITOR_API_HEALTH_URL || 'https://student-backend-814y.onrender.com/api/v1/meta/health'),
   ]);
+  // Nothing answers and neither does a neutral host: this laptop is offline, so
+  // the run says nothing about production. Open alerts are kept as they are.
+  if (!worker.status && !api.status && !(await probe('https://1.1.1.1/cdn-cgi/trace')).status) {
+    console.error(`${now.toISOString()} skipped: this machine is offline`);
+    return;
+  }
   const tickets = await readTickets(databaseUrl, end, end).then((r) => r[0]).catch(() => null);
   const cf = await readCloudflare(process.env.MONITOR_CF_ACCOUNT_ID, now).catch((e) => {
     console.error(e.message.slice(0, 200));
