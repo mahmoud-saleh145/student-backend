@@ -133,6 +133,14 @@ const live = (t: ReturnType<typeof build>, tid = ATT, uid = 'usr_1') =>
 // ---------------------------------------------------------------------------
 
 describe('a lecture PDF grant on the edge liveness probe', () => {
+  it('opens no transaction: BEGIN and COMMIT are two more trips inside the two seconds', async () => {
+    const t = build();
+    await expect(live(t)).resolves.toEqual({ live: true });
+    expect(t.prisma.session.count).toHaveBeenCalledTimes(1);
+    expect(t.prisma.device.count).toHaveBeenCalledTimes(1);
+    expect(t.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('is live, and never consults the video ticket table', async () => {
     // THE REGRESSION. Before the fix this answered { live: false } because
     // `att_x` was looked up as a PlaybackTicket id.
