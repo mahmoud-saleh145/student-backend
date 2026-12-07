@@ -9,6 +9,7 @@ import type { VideoConfig } from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
 import { deriveRedgeTrackKey } from '../../modules/playback/redge-keys';
 import { StorageService } from '../../modules/storage/storage.service';
+import { redgePrivateUploadFilter, redgePrivateUploadScope } from '../../modules/videos/redge-private-upload';
 import { redgeJobId, type RedgeJob } from '../../modules/videos/redge-upload-queue.service';
 import { QUEUE_NAMES } from '../queue.constants';
 import { packageRedgeDash } from './redge-packaging';
@@ -28,7 +29,8 @@ export class RedgeVideoProcessor extends WorkerHost {
   async process(job: Job<RedgeJob>) {
     const { generationId, retryNumber = 0 } = job.data;
     const enabled = this.config.get('REDGE_AUTO_PROCESS') === 'true' || this.config.get('REDGE_MANUAL_PROCESS') === 'true';
-    if (!enabled || !/^[\da-f]{64}$/.test(generationId) || (!Number.isSafeInteger(retryNumber) || retryNumber < 0 || job.id !== redgeJobId(generationId, retryNumber))) {
+    const scope = enabled ? undefined : redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'));
+    if ((!enabled && !scope) || !/^[\da-f]{64}$/.test(generationId) || (!Number.isSafeInteger(retryNumber) || retryNumber < 0 || job.id !== redgeJobId(generationId, retryNumber))) {
       throw new UnrecoverableError('Redge worker is disabled or its intent is invalid');
     }
     const asset = await this.prisma.redgeDashAsset.findUnique({
@@ -36,6 +38,10 @@ export class RedgeVideoProcessor extends WorkerHost {
       include: { video: { select: { sourceKey: true, sourceSizeBytes: true, durationSeconds: true, deletedAt: true, status: true } } },
     });
     if (!asset || (asset.retryNumber ?? 0) !== retryNumber || asset.status === 'FAILED') return;
+    if (scope && (asset.videoId !== scope.videoId || !asset.sourceKey || !await this.prisma.video.findFirst({
+      where: { ...redgePrivateUploadFilter(scope), sourceKey: asset.sourceKey },
+      select: { id: true },
+    }))) throw new UnrecoverableError('Redge job is outside the active private upload scope');
     const publishVideoReadiness = () => this.prisma.video.updateMany({
       where: {
         id: asset.videoId, sourceKey: asset.sourceKey, drmProvider: 'redge', deletedAt: null,
