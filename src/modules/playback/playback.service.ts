@@ -2213,6 +2213,8 @@ export class PlaybackService {
    *   - a non-preview document needs live course entitlement, and a scoped one
    *     needs that section too.
    *   - a protected document is device-bound, exactly as it was at signing time.
+   *   - staff are resolved with their own role, and are exempt from the
+   *     publication, section and device rules, as they are when signing.
    *
    * **One deliberate difference**, identical to the library branch: the probe
    * carries only the ticket id and `uid`, not `sid`/`did`, so this asks whether
@@ -2227,21 +2229,25 @@ export class PlaybackService {
   ): Promise<{ live: boolean }> {
     if (!attachmentId) return { live: false };
 
-    const attachment = await this.prisma.attachment.findFirst({
-      where: { id: attachmentId, ...notDeleted },
-      select: {
-        id: true,
-        courseId: true,
-        lessonId: true,
-        sectionId: true,
-        isPreview: true,
-        isProtected: true,
-      },
-    });
+    const [attachment, user] = await Promise.all([
+      this.prisma.attachment.findFirst({
+        where: { id: attachmentId, ...notDeleted },
+        select: {
+          id: true,
+          courseId: true,
+          lessonId: true,
+          sectionId: true,
+          isPreview: true,
+          isProtected: true,
+        },
+      }),
+      this.prisma.user.findUnique({ where: { id: userId }, select: { role: true } }),
+    ]);
 
-    if (!attachment) return { live: false };
+    if (!attachment || !user) return { live: false };
+    const isStudent = user.role === UserRole.STUDENT;
 
-    // Every check below needs only the attachment row, and none of them
+    // Every check below needs only those two rows, and none of them
     // writes, so they run together: one database round trip after the first
     // instead of up to seven in a row. The media Worker gives this probe two
     // seconds; run one after another they took longer than that, so the Worker
@@ -2251,13 +2257,13 @@ export class PlaybackService {
     const needsEntitlement = !attachment.isPreview;
     const [lesson, section, decision, allowed, [activeSessions, activeDevices]] =
       await Promise.all([
-        attachment.lessonId
+        isStudent && attachment.lessonId
           ? this.prisma.lesson.findUnique({
               where: { id: attachment.lessonId },
               select: { status: true, sectionId: true, section: { select: { status: true } } },
             })
           : null,
-        attachment.sectionId
+        isStudent && attachment.sectionId
           ? this.prisma.courseSection.findUnique({
               where: { id: attachment.sectionId },
               select: { status: true },
@@ -2266,14 +2272,14 @@ export class PlaybackService {
         needsEntitlement
           ? this.access.resolve({
               userId,
-              role: UserRole.STUDENT,
+              role: user.role,
               courseId: attachment.courseId,
             })
           : null,
         // Asked whenever the document could be section-scoped. Whether it is
         // depends on the lesson read above, so a lecture whose lesson has no
         // section asks without needing the answer.
-        needsEntitlement && (attachment.sectionId || attachment.lessonId)
+        isStudent && needsEntitlement && (attachment.sectionId || attachment.lessonId)
           ? this.access.allowedSectionIds(userId, attachment.courseId)
           : null,
         this.prisma.$transaction([
@@ -2315,7 +2321,7 @@ export class PlaybackService {
     // Only device-bound material needs a device. `isProtected` is precisely what
     // made `issueTicket` call `assertAuthorizedForProtectedContent`, so an
     // unprotected syllabus is not device-bound here either.
-    if (attachment.isProtected && activeDevices === 0) return { live: false };
+    if (isStudent && attachment.isProtected && activeDevices === 0) return { live: false };
 
     return { live: true };
   }
