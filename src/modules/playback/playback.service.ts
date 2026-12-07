@@ -2213,6 +2213,8 @@ export class PlaybackService {
    *   - a non-preview document needs live course entitlement, and a scoped one
    *     needs that section too.
    *   - a protected document is device-bound, exactly as it was at signing time.
+   *   - staff are resolved with their own role, and are exempt from the
+   *     publication, section and device rules, as they are when signing.
    *
    * **One deliberate difference**, identical to the library branch: the probe
    * carries only the ticket id and `uid`, not `sid`/`did`, so this asks whether
@@ -2227,39 +2229,72 @@ export class PlaybackService {
   ): Promise<{ live: boolean }> {
     if (!attachmentId) return { live: false };
 
-    const attachment = await this.prisma.attachment.findFirst({
-      where: { id: attachmentId, ...notDeleted },
-      select: {
-        id: true,
-        courseId: true,
-        lessonId: true,
-        sectionId: true,
-        isPreview: true,
-        isProtected: true,
-      },
-    });
+    const [attachment, user] = await Promise.all([
+      this.prisma.attachment.findFirst({
+        where: { id: attachmentId, ...notDeleted },
+        select: {
+          id: true,
+          courseId: true,
+          lessonId: true,
+          sectionId: true,
+          isPreview: true,
+          isProtected: true,
+        },
+      }),
+      this.prisma.user.findUnique({ where: { id: userId }, select: { role: true } }),
+    ]);
 
-    if (!attachment) return { live: false };
+    if (!attachment || !user) return { live: false };
+    const isStudent = user.role === UserRole.STUDENT;
 
-    let lessonStatus: ContentStatus | null = null;
-    let sectionStatus: ContentStatus | null = null;
+    // Every check below needs only those two rows, and none of them
+    // writes, so they run together: one database round trip after the first
+    // instead of up to seven in a row. The media Worker gives this probe two
+    // seconds; run one after another they took longer than that, so the Worker
+    // timed out, failed open, and never saw a revocation. The rules and their
+    // outcome are unchanged: a check that does not apply is skipped as before,
+    // and every condition must still hold.
+    const needsEntitlement = !attachment.isPreview;
+    const [lesson, section, decision, allowed, [activeSessions, activeDevices]] =
+      await Promise.all([
+        isStudent && attachment.lessonId
+          ? this.prisma.lesson.findUnique({
+              where: { id: attachment.lessonId },
+              select: { status: true, sectionId: true, section: { select: { status: true } } },
+            })
+          : null,
+        isStudent && attachment.sectionId
+          ? this.prisma.courseSection.findUnique({
+              where: { id: attachment.sectionId },
+              select: { status: true },
+            })
+          : null,
+        needsEntitlement
+          ? this.access.resolve({
+              userId,
+              role: user.role,
+              courseId: attachment.courseId,
+            })
+          : null,
+        // Asked whenever the document could be section-scoped. Whether it is
+        // depends on the lesson read above, so a lecture whose lesson has no
+        // section asks without needing the answer.
+        isStudent && needsEntitlement && (attachment.sectionId || attachment.lessonId)
+          ? this.access.allowedSectionIds(userId, attachment.courseId)
+          : null,
+        this.prisma.$transaction([
+          this.prisma.session.count({ where: { userId, status: 'ACTIVE' } }),
+          this.prisma.device.count({ where: { userId, status: DeviceStatus.ACTIVE } }),
+        ]),
+      ]);
 
-    if (attachment.lessonId) {
-      const lesson = await this.prisma.lesson.findUnique({
-        where: { id: attachment.lessonId },
-        select: { status: true, section: { select: { status: true } } },
-      });
-      lessonStatus = lesson?.status ?? null;
-      sectionStatus = lesson?.section?.status ?? null;
-    }
-
-    if (attachment.sectionId) {
-      const section = await this.prisma.courseSection.findUnique({
-        where: { id: attachment.sectionId },
-        select: { status: true },
-      });
-      sectionStatus = section?.status ?? null;
-    }
+    const lessonStatus: ContentStatus | null = attachment.lessonId ? (lesson?.status ?? null) : null;
+    // A section-scoped row's own section wins over the lesson's, as before.
+    const sectionStatus: ContentStatus | null = attachment.sectionId
+      ? (section?.status ?? null)
+      : attachment.lessonId
+        ? (lesson?.section?.status ?? null)
+        : null;
 
     const unpublished =
       (lessonStatus !== null && lessonStatus !== ContentStatus.PUBLISHED) ||
@@ -2269,43 +2304,24 @@ export class PlaybackService {
     // Entitlement. A preview is openable by anyone, which is what makes it a
     // preview; everything else needs the course, and a scoped document its
     // section - resolved through the lesson for a lecture-scoped row.
-    if (!attachment.isPreview) {
-      const decision = await this.access.resolve({
-        userId,
-        role: UserRole.STUDENT,
-        courseId: attachment.courseId,
-      });
-      if (!decision.canAccessContent) return { live: false };
+    if (needsEntitlement) {
+      if (!decision?.canAccessContent) return { live: false };
 
-      let scopedSectionId: string | null = attachment.sectionId;
-      if (!scopedSectionId && attachment.lessonId) {
-        const lesson = await this.prisma.lesson.findUnique({
-          where: { id: attachment.lessonId },
-          select: { sectionId: true },
-        });
-        scopedSectionId = lesson?.sectionId ?? null;
-      }
+      const scopedSectionId: string | null =
+        attachment.sectionId ?? (attachment.lessonId ? (lesson?.sectionId ?? null) : null);
 
-      if (scopedSectionId) {
-        const allowed = await this.access.allowedSectionIds(userId, attachment.courseId);
-        // `null` is whole-course access, so there is nothing to narrow.
-        if (allowed !== null && !allowed.includes(scopedSectionId)) {
-          return { live: false };
-        }
+      // `null` is whole-course access, so there is nothing to narrow.
+      if (scopedSectionId && allowed !== null && !allowed.includes(scopedSectionId)) {
+        return { live: false };
       }
     }
-
-    const [activeSessions, activeDevices] = await this.prisma.$transaction([
-      this.prisma.session.count({ where: { userId, status: 'ACTIVE' } }),
-      this.prisma.device.count({ where: { userId, status: DeviceStatus.ACTIVE } }),
-    ]);
 
     if (activeSessions === 0) return { live: false };
 
     // Only device-bound material needs a device. `isProtected` is precisely what
     // made `issueTicket` call `assertAuthorizedForProtectedContent`, so an
     // unprotected syllabus is not device-bound here either.
-    if (attachment.isProtected && activeDevices === 0) return { live: false };
+    if (isStudent && attachment.isProtected && activeDevices === 0) return { live: false };
 
     return { live: true };
   }
