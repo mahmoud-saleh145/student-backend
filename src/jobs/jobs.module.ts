@@ -1,3 +1,4 @@
+import { redgePrivateUploadScope } from '../modules/videos/redge-private-upload';
 import { RedgeVideoProcessor } from './processors/redge-video.processor';
 import { BullModule } from '@nestjs/bullmq';
 import { Logger, Module, type Type } from '@nestjs/common';
@@ -61,7 +62,8 @@ export function selectProcessors(
   spec: string | undefined,
   pdfOptimizationEnabled = isPdfOptimizationEnabled(),
 ): Type<unknown>[] {
-  const redgeEnabled = process.env.REDGE_AUTO_PROCESS === 'true' || process.env.REDGE_MANUAL_PROCESS === 'true';
+  const redgeEnabled = process.env.REDGE_AUTO_PROCESS === 'true' || process.env.REDGE_MANUAL_PROCESS === 'true' ||
+    Boolean(redgePrivateUploadScope(process.env.REDGE_PRIVATE_AUTO_UPLOAD));
   const names = (spec ?? '')
     .split(',')
     .map((n) => n.trim())
