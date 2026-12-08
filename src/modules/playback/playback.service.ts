@@ -2248,14 +2248,15 @@ export class PlaybackService {
     const isStudent = user.role === UserRole.STUDENT;
 
     // Every check below needs only those two rows, and none of them
-    // writes, so they run together: one database round trip after the first
-    // instead of up to seven in a row. The media Worker gives this probe two
-    // seconds; run one after another they took longer than that, so the Worker
-    // timed out, failed open, and never saw a revocation. The rules and their
-    // outcome are unchanged: a check that does not apply is skipped as before,
-    // and every condition must still hold.
+    // writes, so they run together and the probe takes as long as its slowest
+    // check (entitlement, itself a few reads in a row) rather than the sum of
+    // them all. The media Worker gives this probe two seconds; run one after
+    // another they took longer than that, so the Worker timed out, failed open,
+    // and never saw a revocation. The rules and their outcome are unchanged: a
+    // check that does not apply is skipped as before, and every condition must
+    // still hold.
     const needsEntitlement = !attachment.isPreview;
-    const [lesson, section, decision, allowed, [activeSessions, activeDevices]] =
+    const [lesson, section, decision, allowed, activeSessions, activeDevices] =
       await Promise.all([
         isStudent && attachment.lessonId
           ? this.prisma.lesson.findUnique({
@@ -2282,10 +2283,10 @@ export class PlaybackService {
         isStudent && needsEntitlement && (attachment.sectionId || attachment.lessonId)
           ? this.access.allowedSectionIds(userId, attachment.courseId)
           : null,
-        this.prisma.$transaction([
-          this.prisma.session.count({ where: { userId, status: 'ACTIVE' } }),
-          this.prisma.device.count({ where: { userId, status: DeviceStatus.ACTIVE } }),
-        ]),
+        // Two independent counts, not a transaction: BEGIN and COMMIT would make
+        // this four trips in a row, for a snapshot neither rule needs.
+        this.prisma.session.count({ where: { userId, status: 'ACTIVE' } }),
+        this.prisma.device.count({ where: { userId, status: DeviceStatus.ACTIVE } }),
       ]);
 
     const lessonStatus: ContentStatus | null = attachment.lessonId ? (lesson?.status ?? null) : null;
