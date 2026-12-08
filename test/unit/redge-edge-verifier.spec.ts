@@ -45,6 +45,22 @@ describe('Redge signed edge verifier', () => {
     expect(findFirst).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])('requires preview authorization for an uncounted ticket (preview=%s)', async (isPreview) => {
+    const { verify, findFirst, authorizeRedgeLicenseTicket } = setup();
+    const path = request();
+    findFirst.mockResolvedValueOnce({
+      playId: null, user: { role: 'STUDENT', status: 'ACTIVE' }, device: { deviceKey: 'bound' },
+    });
+    authorizeRedgeLicenseTicket.mockResolvedValueOnce({
+      playId: null, lesson: { isPreview },
+      redgeAsset: { id: 'generation', status: 'READY', publishedAt: new Date() },
+    });
+    expect(await verify(path, proof(path))).toEqual({ status: 200, live: isPreview });
+    expect(authorizeRedgeLicenseTicket).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'student', deviceKey: 'bound' }), 'ticket', 'video', 'media',
+    );
+  });
+
   it('fails closed when replay storage is down or the tuple is absent', async () => {
     const { verify, set, findFirst, authorizeRedgeLicenseTicket } = setup();
     const path = request();
