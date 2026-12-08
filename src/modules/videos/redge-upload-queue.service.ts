@@ -1,3 +1,4 @@
+import { redgePrivateUploadFilter, redgePrivateUploadScope } from './redge-private-upload';
 import { withinQueueTimeout } from './video-queue-timeout';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
@@ -41,10 +42,17 @@ export class RedgeUploadQueue {
 
   async record(video: { id: string; sourceKey: string | null }, accepting: boolean, trigger: 'upload' | 'manual' = 'upload') {
     const enabled = trigger === 'manual' ? this.isManualEnabled() : this.config.get('REDGE_AUTO_PROCESS') === 'true';
-    if (!video.sourceKey || !enabled) return;
+    if (!video.sourceKey) return;
+    const scope = enabled || trigger !== 'upload' ? undefined :
+      redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'));
+    if (!enabled && scope?.videoId !== video.id) return;
     const rootId = 'r1';
     const id = createHash('sha256').update(JSON.stringify([video.id, video.sourceKey, rootId])).digest('hex');
     try {
+      if (scope && !await this.prisma.video.findFirst({
+        where: { ...redgePrivateUploadFilter(scope), sourceKey: video.sourceKey },
+        select: { id: true },
+      })) return;
       const asset = accepting
         ? await this.prisma.redgeDashAsset.upsert({
             where: { id },
@@ -52,7 +60,13 @@ export class RedgeUploadQueue {
             update: {},
           })
         : await this.prisma.redgeDashAsset.findUnique({ where: { id } });
-      if (asset?.status === 'QUEUED' || asset?.status === 'PROCESSING') await this.enqueue(id, asset.retryNumber);
+      if (asset?.status === 'QUEUED' || asset?.status === 'PROCESSING') {
+        await this.enqueue(id, asset.retryNumber);
+        if (scope && accepting) this.logger.log({
+          event: 'redge_private_upload_scheduled', videoId: scope.videoId,
+          courseId: scope.courseId, generationId: id,
+        });
+      }
       return asset?.status;
     } catch {
       this.logger.warn('Redge upload intent could not be delivered');
@@ -61,7 +75,8 @@ export class RedgeUploadQueue {
   }
 
   async status(video: { id: string; sourceKey: string | null }) {
-    if (!video.sourceKey || !this.isProcessingEnabled()) return undefined;
+    const scopedVideo = redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'))?.videoId;
+    if (!video.sourceKey || (!this.isProcessingEnabled() && scopedVideo !== video.id)) return undefined;
     return this.prisma.redgeDashAsset.findFirst({
       where: { videoId: video.id, sourceKey: video.sourceKey },
       select: { id: true, status: true, publishedAt: true, retryNumber: true },
@@ -88,9 +103,14 @@ export class RedgeUploadQueue {
   }
 
   async reconcile(): Promise<void> {
-    if (!this.isProcessingEnabled()) return;
+    const enabled = this.isProcessingEnabled();
+    const scope = enabled ? undefined : redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'));
+    if (!enabled && !scope) return;
     const rows = await this.prisma.redgeDashAsset.findMany({
-      where: { sourceKey: { not: null }, status: { in: ['QUEUED', 'PROCESSING'] } },
+      where: {
+        sourceKey: { not: null }, status: { in: ['QUEUED', 'PROCESSING'] },
+        ...(scope ? { video: redgePrivateUploadFilter(scope) } : {}),
+      },
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }], take: 50, select: { id: true, retryNumber: true },
     });
     for (const { id, retryNumber } of rows) {
