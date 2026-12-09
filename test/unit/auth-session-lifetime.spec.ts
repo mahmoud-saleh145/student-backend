@@ -87,12 +87,13 @@ interface Harness {
   service: AuthService;
   prisma: PrismaDouble;
   /** Typed view of `prisma.session`, for the assertions that read its writes. */
-  session: { update: jest.Mock };
+  session: { updateMany: jest.Mock };
   /** Typed view of `prisma.refreshToken`. */
   refreshToken: { create: jest.Mock };
   refreshTokenUpdateMany: jest.Mock;
   sessionUpdateMany: jest.Mock;
   securityRecord: jest.Mock;
+  toPublicUser: jest.Mock;
   config: { accessTtl: number; refreshTtl: number; refreshReuseGraceSeconds: number };
 }
 
@@ -140,7 +141,6 @@ function harness(options: {
 
   const refreshTokenUpdateMany = jest.fn(async () => ({ count: 1 }));
   const sessionUpdateMany = jest.fn(async () => ({ count: 1 }));
-  const sessionUpdate = jest.fn(async () => ({ id: 'ses_1' }));
   const refreshTokenCreate = jest.fn(async () => ({ id: 'rt_new' }));
   const securityRecord = jest.fn(async () => undefined);
 
@@ -154,7 +154,6 @@ function harness(options: {
     },
     session: {
       findUnique: jest.fn(async () => stored?.session ?? null),
-      update: sessionUpdate,
       updateMany: sessionUpdateMany,
     },
     $transaction: async (arg: unknown): Promise<unknown> => {
@@ -217,11 +216,12 @@ function harness(options: {
   return {
     service,
     prisma,
-    session: prisma.session as { update: jest.Mock },
+    session: prisma.session as { updateMany: jest.Mock },
     refreshToken: prisma.refreshToken as { create: jest.Mock },
     refreshTokenUpdateMany,
     sessionUpdateMany,
     securityRecord,
+    toPublicUser: users.toPublicUser,
     config,
   };
 }
@@ -236,7 +236,7 @@ describe('AuthService.refresh — persistent session lifetime', () => {
     const before = Date.now();
     const result = await service.refresh('refresh-token', META);
 
-    const update = session.update.mock.calls[0]![0] as RowData;
+    const update = session.updateMany.mock.calls[0]![0] as RowData;
 
     const expectedExpiry = before + config.refreshTtl * 1000;
     // Within a minute of tolerance: the assertion is that it MOVED, and that it
@@ -255,13 +255,46 @@ describe('AuthService.refresh — persistent session lifetime', () => {
 
     await service.refresh('refresh-token', META);
 
-    const sessionExpiry = (session.update.mock.calls[0]![0] as RowData).data.expiresAt;
+    const sessionExpiry = (session.updateMany.mock.calls[0]![0] as RowData).data.expiresAt;
     const tokenExpiry = (refreshToken.create.mock.calls[0]![0] as RowData).data.expiresAt;
 
     // They must not drift apart: a refresh token that outlives its session (or
     // the reverse) means one of the two is unreachable in practice.
     expect(Math.abs(sessionExpiry.getTime() - tokenExpiry.getTime())).toBeLessThan(1000);
     expect(config.refreshTtl).toBeGreaterThanOrEqual(THIRTY_DAYS_S);
+  });
+});
+
+describe('AuthService.refresh — response preparation', () => {
+  it.each([53_000, 60_000])('can retry after a profile read fails %ims before retry', async (delay) => {
+    const h = harness();
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    const unavailable = new Error('temporary profile read error');
+    h.toPublicUser.mockRejectedValueOnce(unavailable);
+
+    try {
+      await expect(h.service.refresh('fixture-predecessor', META)).rejects.toBe(unavailable);
+      expect(h.refreshTokenUpdateMany).not.toHaveBeenCalled();
+      expect(h.refreshToken.create).not.toHaveBeenCalled();
+      clock.mockReturnValue(now + delay);
+      await expect(h.service.refresh('fixture-predecessor', META)).resolves.toHaveProperty(
+        'refreshToken',
+      );
+      expect(h.refreshToken.create).toHaveBeenCalledTimes(1);
+      expect(h.securityRecord).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('creates no successor when the session is revoked before the transaction updates it', async () => {
+    const h = harness();
+    h.sessionUpdateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(h.service.refresh('fixture-predecessor', META)).rejects.toMatchObject({
+      code: 'SESSION_EXPIRED',
+    });
+    expect(h.refreshToken.create).not.toHaveBeenCalled();
   });
 });
 

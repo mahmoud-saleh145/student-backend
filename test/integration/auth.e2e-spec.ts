@@ -3,11 +3,13 @@ import { JwtService } from '@nestjs/jwt';
 import { AccountStatus, PrismaClient, UserRole } from '@prisma/client';
 
 import { authConfig } from '../../src/config/configuration';
+import { UsersService } from '../../src/modules/users/users.service';
 
 import {
   API,
   TEST_PASSWORD,
   bootstrapTestApp,
+  createDevice,
   createUser,
   errorCode,
   http,
@@ -264,6 +266,46 @@ describe('auth', () => {
   // ---------------------------------------------------------------------------
 
   describe('POST /auth/refresh', () => {
+    it('leaves the predecessor usable when profile preparation fails', async () => {
+      const user = await createUser(prisma);
+      const session = await login(app, user.phone);
+      const profile = jest.spyOn(app.get(UsersService), 'toPublicUser')
+        .mockRejectedValueOnce(new Error('profile database temporarily unavailable'));
+      const refresh = () =>
+        http(app).post(`${API}/auth/refresh`).set('X-Device-Id', 'test-device-key')
+          .send({ refreshToken: session.refreshToken });
+
+      try {
+        await refresh().expect(500);
+      } finally {
+        profile.mockRestore();
+      }
+
+      expect(await prisma.refreshToken.count({ where: { userId: user.id } })).toBe(1);
+      expect(await prisma.refreshToken.count({
+        where: { userId: user.id, usedAt: null, revokedAt: null },
+      })).toBe(1);
+      await refresh().expect(200);
+    });
+
+    it('does not issue a successor to a session bound to a revoked device', async () => {
+      const user = await createUser(prisma);
+      const device = await createDevice(prisma, user.id);
+      const session = await login(app, user.phone);
+      await prisma.session.updateMany({
+        where: { userId: user.id },
+        data: { deviceId: device.id },
+      });
+      await prisma.device.update({ where: { id: device.id }, data: { status: 'REVOKED' } });
+
+      await http(app).post(`${API}/auth/refresh`)
+        .set('X-Device-Id', 'test-device-key')
+        .send({ refreshToken: session.refreshToken })
+        .expect(401);
+
+      expect(await prisma.refreshToken.count({ where: { userId: user.id } })).toBe(1);
+    });
+
     it('rotates the refresh token', async () => {
       const user = await createUser(prisma);
       const session = await login(app, user.phone);
