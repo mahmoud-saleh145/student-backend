@@ -32,12 +32,15 @@ export function createRedgeEdgeVerifier(
         where: { id: args.ticket, userId: args.uid, sessionId: args.sid, deviceId: args.did, videoId: args.video, redgeAssetId: args.generation },
         select: { playId: true, user: { select: { role: true, status: true } }, device: { select: { deviceKey: true } } },
       });
-      if (!identity?.device || !identity.playId) return respond(200);
+      if (!identity?.device) return respond(200);
       const ticket = await playback.authorizeRedgeLicenseTicket({
         id: args.uid, sessionId: args.sid, deviceId: args.did, deviceKey: identity.device.deviceKey,
         role: identity.user.role, status: identity.user.status, phone: '', fullName: '',
       }, args.ticket, args.video, 'media');
-      return respond(200, ticket.playId === identity.playId && ticket.redgeAsset?.id === args.generation &&
+      // A free preview deliberately has no counted play. The shared media check
+      // still validates the current lesson, entitlement, session and device.
+      return respond(200, ticket.playId === identity.playId &&
+        (ticket.playId !== null || ticket.lesson.isPreview) && ticket.redgeAsset?.id === args.generation &&
         ticket.redgeAsset.status === 'READY' && Boolean(ticket.redgeAsset.publishedAt));
     } catch (error) {
       if (error instanceof HttpException && [401, 403, 404].includes(error.getStatus())) return respond(200);
