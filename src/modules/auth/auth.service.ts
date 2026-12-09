@@ -5,6 +5,7 @@ import {
   AccountStatus,
   AuditAction,
   DeviceStatus,
+  type Prisma,
   SecurityEventType,
   SecuritySeverity,
   SessionStatus,
@@ -505,6 +506,7 @@ export class AuthService {
         ipAddress: meta.ip,
         userAgent: meta.userAgent,
         message: 'Reuse of a rotated refresh token — revoking the token family',
+        metadata: { classification: 'after_grace', ageSeconds: Math.round(ageSeconds) },
       });
       await this.revokeFamily(stored.familyId, 'Refresh token reuse detected');
       throw new AppException(ErrorCode.SESSION_EXPIRED, {
@@ -544,6 +546,8 @@ export class AuthService {
       familyId: stored.familyId,
     });
 
+    const response = await this.prepareRefreshResponse(user.id, issued, meta);
+
     const rotated = await this.prisma.$transaction(async (tx) => {
       // Compare-and-set (audit F-12). `stored` was read outside this
       // transaction, so two refreshes presenting the same token at the same
@@ -558,6 +562,8 @@ export class AuthService {
         data: { usedAt: new Date() },
       });
       if (claimed.count !== 1) return false;
+
+      await this.renewRefreshSession(tx, stored.sessionId, user, issued.refreshExpiresAt);
 
       const next = await tx.refreshToken.create({
         data: {
@@ -574,27 +580,6 @@ export class AuthService {
         data: { replacedById: next.id },
       });
 
-      // The session expiry slides with the refresh token.
-      //
-      // It was written once, at sign-in, and never moved: a fixed timestamp 30
-      // days out. The refresh token, by contrast, is re-issued with a fresh
-      // 30-day window on every rotation. So a student who stayed signed in for
-      // a month held a perfectly valid, endlessly-renewing refresh token and a
-      // session that expired anyway — `JwtAuthGuard` rejects on
-      // `session.expiresAt`, and the refresh that should have rescued it was
-      // already too late. The server-side session is the ceiling on the whole
-      // login, and it was the one part that did not renew.
-      //
-      // Sliding it keeps the two lifetimes compatible, which is the property
-      // that actually matters: the session now expires only after 30 days of
-      // genuine inactivity, not 30 days after first contact.
-      await tx.session.update({
-        where: { id: stored.sessionId },
-        data: {
-          lastSeenAt: new Date(),
-          expiresAt: issued.refreshExpiresAt,
-        },
-      });
       return true;
     });
 
@@ -611,18 +596,7 @@ export class AuthService {
       return this.rotateRefresh(refreshToken, meta, true);
     }
 
-    // Re-evaluate the device on refresh too: an admin may have revoked it
-    // mid-session, and the client should learn that at the next refresh
-    // rather than at the next playback attempt.
-    const deviceStatus = await this.currentDeviceStatus(user.id, meta.device.deviceKey);
-
-    return {
-      user: await this.users.toPublicUser(user.id),
-      accessToken: issued.accessToken,
-      refreshToken: issued.refreshToken,
-      expiresIn: issued.expiresIn,
-      device: deviceStatus,
-    };
+    return response;
   }
 
   /**
@@ -699,6 +673,7 @@ export class AuthService {
       ipAddress: meta.ip,
       userAgent: meta.userAgent,
       message: 'Rotated refresh token replayed within the reuse grace window — reissued',
+      metadata: { classification: 'within_grace' },
     });
 
     const issued = await this.tokens.issue({
@@ -708,10 +683,13 @@ export class AuthService {
       familyId: spent.familyId,
     });
 
+    const response = await this.prepareRefreshResponse(user.id, issued, meta);
+
     // A real row, not a token minted into thin air: an unregistered token would
     // be read as forgery on its next presentation and revoke the family — the
     // exact failure this method exists to prevent.
     await this.prisma.$transaction(async (tx) => {
+      await this.renewRefreshSession(tx, spent.sessionId, user, issued.refreshExpiresAt);
       await tx.refreshToken.create({
         data: {
           userId: user.id,
@@ -721,23 +699,71 @@ export class AuthService {
           expiresAt: issued.refreshExpiresAt,
         },
       });
-
-      await tx.session.update({
-        where: { id: spent.sessionId },
-        data: {
-          lastSeenAt: new Date(),
-          expiresAt: issued.refreshExpiresAt,
-        },
-      });
     });
 
-    return {
-      user: await this.users.toPublicUser(user.id),
-      accessToken: issued.accessToken,
-      refreshToken: issued.refreshToken,
-      expiresIn: issued.expiresIn,
-      device: await this.currentDeviceStatus(user.id, meta.device.deviceKey),
-    };
+    return response;
+  }
+
+  private async prepareRefreshResponse(
+    userId: string,
+    issued: { accessToken: string; refreshToken: string; expiresIn: number },
+    meta: RequestMeta,
+  ): Promise<AuthResult> {
+    // Build the response before consuming the predecessor or creating a successor.
+    const startedAt = performance.now();
+    let stage: 'device_status' | 'user_profile' = 'device_status';
+    try {
+      const device = await this.currentDeviceStatus(userId, meta.device.deviceKey);
+      stage = 'user_profile';
+      return {
+        user: await this.users.toPublicUser(userId),
+        accessToken: issued.accessToken,
+        refreshToken: issued.refreshToken,
+        expiresIn: issued.expiresIn,
+        device,
+      };
+    } catch (error) {
+      const requestId = meta.requestId ?? '';
+      this.logger.warn({
+        event: 'auth.refresh.response_assembly_failed',
+        requestId: /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(requestId) ? requestId : null,
+        rotation: 'not_committed',
+        stage,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
+      throw error;
+    }
+  }
+
+  private async renewRefreshSession(
+    tx: Prisma.TransactionClient,
+    sessionId: string,
+    user: { id: string; role: UserRole; status: AccountStatus; credentialsChangedAt: Date },
+    expiresAt: Date,
+  ): Promise<void> {
+    // A profile lookup can race a revocation. Update only the still-active
+    // session and roll back any token writes if authorization has changed.
+    const updated = await tx.session.updateMany({
+      where: {
+        id: sessionId,
+        userId: user.id,
+        status: SessionStatus.ACTIVE,
+        OR: [
+          { deviceId: null },
+          { device: { is: { status: { not: DeviceStatus.REVOKED } } } },
+        ],
+        user: {
+          deletedAt: null,
+          role: user.role,
+          status: user.status,
+          credentialsChangedAt: user.credentialsChangedAt,
+        },
+      },
+      data: { lastSeenAt: new Date(), expiresAt },
+    });
+    if (updated.count !== 1) {
+      throw new AppException(ErrorCode.SESSION_EXPIRED, { message: 'Session revoked' });
+    }
   }
 
   private async currentDeviceStatus(userId: string, deviceKey: string | null) {
