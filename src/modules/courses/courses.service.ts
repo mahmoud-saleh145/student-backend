@@ -149,7 +149,7 @@ export class CoursesService {
 
     const orderBy = this.orderFor(filters.sort);
 
-    const [courses, total] = await this.prisma.$transaction([
+    const [courses, total] = await Promise.all([
       this.prisma.course.findMany({
         where,
         include: COURSE_INCLUDE,
@@ -218,7 +218,7 @@ export class CoursesService {
 
     Object.assign(where, await this.access.studentCourseWhere(params.userId));
 
-    const [courses, total] = await this.prisma.$transaction([
+    const [courses, total] = await Promise.all([
       this.prisma.course.findMany({
         where,
         include: COURSE_INCLUDE,

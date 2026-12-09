@@ -90,7 +90,7 @@ export class SupportService {
   async listForStudent(params: { userId: string; page: number; pageSize: number }) {
     const where: Prisma.SupportTicketWhereInput = { userId: params.userId };
 
-    const [rows, total] = await this.prisma.$transaction([
+    const [rows, total] = await Promise.all([
       this.prisma.supportTicket.findMany({
         where,
         orderBy: { lastMessageAt: 'desc' },
@@ -217,7 +217,7 @@ export class SupportService {
         : {}),
     };
 
-    const [rows, total] = await this.prisma.$transaction([
+    const [rows, total] = await Promise.all([
       this.prisma.supportTicket.findMany({
         where,
         orderBy: [{ status: 'asc' }, { lastMessageAt: 'desc' }],
@@ -418,7 +418,7 @@ export class SupportService {
 
   /** Inbox counters for the dashboard badge. */
   async counters() {
-    const [open, pending, resolved, closed, unread] = await this.prisma.$transaction([
+    const [open, pending, resolved, closed, unread] = await Promise.all([
       this.prisma.supportTicket.count({ where: { status: SupportTicketStatus.OPEN } }),
       this.prisma.supportTicket.count({ where: { status: SupportTicketStatus.PENDING } }),
       this.prisma.supportTicket.count({ where: { status: SupportTicketStatus.RESOLVED } }),
