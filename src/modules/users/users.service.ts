@@ -413,7 +413,7 @@ export class UsersService {
         : {}),
     };
 
-    const [rows, total] = await this.prisma.$transaction([
+    const [rows, total] = await Promise.all([
       this.prisma.user.findMany({
         where,
         select: PUBLIC_USER_SELECT,
@@ -827,7 +827,7 @@ export class UsersService {
       ...(params.q ? { fullName: { contains: params.q, mode: 'insensitive' } } : {}),
     };
 
-    const [rows, total] = await this.prisma.$transaction([
+    const [rows, total] = await Promise.all([
       this.prisma.user.findMany({
         where,
         select: {
@@ -887,7 +887,7 @@ export class UsersService {
         : {}),
     };
 
-    const [rows, total] = await this.prisma.$transaction([
+    const [rows, total] = await Promise.all([
       this.prisma.user.findMany({
         where,
         select: {
