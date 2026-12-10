@@ -261,6 +261,10 @@ export class EnvironmentVariables {
   @IsOptional() @IsString() REDGE_KEY_ROOT_R1?: string;
   @IsOptional() @IsString() REDGE_KEY_CHECK_CHALLENGE?: string;
   @IsOptional() @IsString() REDGE_PACKAGER_PATH?: string;
+  /** Fast Redge preparation from existing mobile HLS: off (default) | allowlist | on. */
+  @IsOptional() @IsIn(['off', 'allowlist', 'on']) REDGE_REMUX_MODE?: 'off' | 'allowlist' | 'on';
+  /** Comma-separated video IDs for REDGE_REMUX_MODE=allowlist. */
+  @IsOptional() @IsString() REDGE_REMUX_VIDEO_IDS?: string;
   @IsOptional() @IsString() REDGE_LOCAL_REQUEST_BUDGET_DIR?: string;
   @IsOptional() @IsString() REDGE_LOCAL_REQUEST_LIMIT?: string;
   /**
