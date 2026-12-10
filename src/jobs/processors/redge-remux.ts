@@ -56,8 +56,11 @@ export function redgeLadder(sourceHeight: number): Height[] {
 export function planRedgeRemux(video: RemuxVideo): RemuxPlan {
   if (video.mobileStatus !== 'READY') throw new RedgeRemuxIneligible('mobile HLS is not READY');
   if (!parseEncryptionKeyId(video.encryptionKeyId, video.id)) throw new RedgeRemuxIneligible('unrecognised HLS key id');
-  const prefix = `hls/${video.id}/`;
-  if (video.hlsPrefix !== prefix) throw new RedgeRemuxIneligible('unexpected HLS prefix');
+  // `hls/<id>/` or a resumable-pipeline generation under it, e.g. `hls/<id>/generations/p1g1/`.
+  const prefix = video.hlsPrefix ?? '';
+  if (!prefix.startsWith(`hls/${video.id}/`) || !prefix.endsWith('/') || prefix.includes('..') || !/^[\w/.-]+$/.test(prefix)) {
+    throw new RedgeRemuxIneligible('unexpected HLS prefix');
+  }
   if (!video.height || !Number.isSafeInteger(video.height) || video.durationSeconds <= 0) {
     throw new RedgeRemuxIneligible('source dimensions or duration unknown');
   }

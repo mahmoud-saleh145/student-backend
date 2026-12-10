@@ -36,6 +36,13 @@ describe('Redge remux eligibility', () => {
     expect(plan.heights).toEqual([480, 720]);
   });
 
+  it('accepts a resumable-pipeline generation prefix and requires playlists inside it', () => {
+    const g = `hls/${id}/generations/p1g1/`;
+    const inGen = video({ hlsPrefix: g, renditions: video().renditions.map((r) => ({ ...r, playlistKey: r.playlistKey.replace(`hls/${id}/`, g) })) });
+    expect(planRedgeRemux(inGen).heights).toEqual([480, 720]);
+    expect(reason(() => planRedgeRemux(video({ hlsPrefix: g })))).toBe('unexpected playlist key');
+  });
+
   it('produces a 480-only ladder for sources below 720, like planRedgeTracks', () => {
     expect(redgeLadder(719)).toEqual([480]);
     expect(planRedgeRemux(video({ height: 480, renditions: [video().renditions[0]] })).heights).toEqual([480]);
