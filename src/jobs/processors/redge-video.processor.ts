@@ -115,6 +115,8 @@ export class RedgeVideoProcessor extends WorkerHost {
           snapshot = await this.remuxSnapshot(asset.videoId);
           try {
             if (!snapshot) throw new RedgeRemuxIneligible('video unavailable');
+            // The HLS must come from this generation's source revision.
+            if (snapshot.video.sourceKey !== sourceKey) throw new RedgeRemuxIneligible('source revision changed');
             plan = planRedgeRemux(snapshot.video);
           } catch (error) {
             if (!(error instanceof RedgeRemuxIneligible)) throw error;
@@ -200,7 +202,7 @@ export class RedgeVideoProcessor extends WorkerHost {
   }
 
   /** The mobile HLS state a remux reads; `mark` changes whenever the mobile pipeline rewrites or re-keys it. */
-  private async remuxSnapshot(videoId: string): Promise<{ video: RemuxVideo; mark: string } | null> {
+  private async remuxSnapshot(videoId: string): Promise<{ video: RemuxVideo & { sourceKey: string | null }; mark: string } | null> {
     const row = await this.prisma.video.findFirst({
       where: { id: videoId, deletedAt: null },
       select: {

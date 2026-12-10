@@ -154,10 +154,20 @@ export async function prepareRedgeTracksFromHls(options: {
       }));
       await writeFile(join(dir, 'local.m3u8'), local, { mode: 0o600 });
     }
-    const ffmpeg = (input: string, args: string[]) => run(options.ffmpeg, [
+    // A local decrypt/demux/probe failure is a property of this HLS, not a
+    // transient fault: fall back to the encode path instead of retrying it.
+    const local = async <T>(work: Promise<T>, what: string): Promise<T> => {
+      try {
+        return await work;
+      } catch (error) {
+        if (signal?.aborted || error instanceof RedgeRemuxIneligible) throw error;
+        throw new RedgeRemuxIneligible(`${what} failed`);
+      }
+    };
+    const ffmpeg = (input: string, args: string[]) => local(run(options.ffmpeg, [
       '-nostdin', '-v', 'error', '-n', '-allowed_extensions', 'ALL', '-protocol_whitelist', 'file,crypto',
       '-i', input, ...args,
-    ], { signal, timeout: 60 * 60_000, maxBuffer: 1024 * 1024 });
+    ], { signal, timeout: 60 * 60_000, maxBuffer: 1024 * 1024 }), 'HLS decrypt/demux');
     for (const rung of plan.rungs) {
       const path = join(directory, `input-${rung.height}.mp4`);
       await ffmpeg(join(hlsDir, String(rung.height), 'local.m3u8'), ['-map', '0:v:0', '-an', '-c', 'copy', path]);
@@ -168,9 +178,9 @@ export async function prepareRedgeTracksFromHls(options: {
     await ffmpeg(join(hlsDir, String(top), 'local.m3u8'), ['-map', '0:a:0', '-vn', '-c', 'copy', audioPath]);
 
     // Codec and duration gate: anything unexpected goes to the encode path.
-    const probe = async (path: string) => JSON.parse((await run(options.ffprobe, [
+    const probe = async (path: string) => JSON.parse((await local(run(options.ffprobe, [
       '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,height,width:format=duration', '-of', 'json', path,
-    ], { signal, timeout: 5 * 60_000, maxBuffer: 1024 * 1024 })).stdout) as {
+    ], { signal, timeout: 5 * 60_000, maxBuffer: 1024 * 1024 }), 'remux probe')).stdout) as {
       streams: { codec_type: string; codec_name: string; height?: number; width?: number }[]; format?: { duration?: string };
     };
     for (const { height, path } of renditions) {

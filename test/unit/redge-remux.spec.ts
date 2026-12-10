@@ -1,5 +1,9 @@
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import {
-  localizeMediaPlaylist, planRedgeRemux, redgeLadder, redgeRemuxAllowed, RedgeRemuxIneligible, rungTier, type RemuxVideo,
+  localizeMediaPlaylist, planRedgeRemux, prepareRedgeTracksFromHls, redgeLadder, redgeRemuxAllowed, RedgeRemuxIneligible, rungTier, type RemuxVideo,
 } from '../../src/jobs/processors/redge-remux';
 
 const id = 'cmwmqw7vx006r9701e2is4o24';
@@ -115,5 +119,30 @@ describe('remux rollout switch', () => {
     expect(redgeRemuxAllowed(config({ REDGE_REMUX_MODE: 'allowlist', REDGE_REMUX_VIDEO_IDS: 'a,b' }), id)).toBe(false);
     expect(redgeRemuxAllowed(config({ REDGE_REMUX_MODE: 'allowlist' }), id)).toBe(false);
     expect(redgeRemuxAllowed(config({ REDGE_REMUX_MODE: 'on' }), id)).toBe(true);
+  });
+});
+
+describe('prepareRedgeTracksFromHls failure handling', () => {
+  const playlist = ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="k"', '#EXTINF:6,', 'seg0.ts', '#EXT-X-ENDLIST', ''].join(String.fromCharCode(10));
+  let dir: string;
+  beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'remux-prep-')); });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+  const run = (download: (dest: string) => Promise<void>) => prepareRedgeTracksFromHls({
+    video: video(), plan: planRedgeRemux(video()), directory: dir,
+    storage: { getObjectBuffer: async () => Buffer.from(playlist), downloadToFile: async (_b: string, _k: string, dest: string) => download(dest) } as never,
+    hlsKeyRoots: { r1: Buffer.alloc(32, 7).toString('base64url') },
+    // Not ffmpeg: node rejects ffmpeg's arguments and exits non-zero, like a failed decrypt.
+    ffmpeg: process.execPath, ffprobe: process.execPath,
+  });
+
+  it('turns a local decrypt/demux failure into ineligibility (encode fallback) and deletes the keys', async () => {
+    await expect(run((dest) => writeFile(dest, 'not a ts'))).rejects.toThrow(new RedgeRemuxIneligible('HLS decrypt/demux failed'));
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it('keeps a download failure retryable rather than falling back, and still deletes the keys', async () => {
+    const error = await run(async () => { throw new Error('socket hang up'); }).catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(RedgeRemuxIneligible);
+    expect(await readdir(dir)).toEqual([]);
   });
 });

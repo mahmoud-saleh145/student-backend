@@ -107,7 +107,9 @@ describe('F-12 two refreshes with the same token at the same instant', () => {
 
     const prisma = {
       refreshToken,
-      session: { update: jest.fn(async () => ({})), updateMany: jest.fn(async () => ({ count: 0 })) },
+      // renewRefreshSession updates only a still-ACTIVE, unrevoked session; this
+      // harness models one that is active, unless a test says otherwise.
+      session: { update: jest.fn(async () => ({})), updateMany: jest.fn(async () => ({ count: 1 })) },
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ refreshToken, session: prisma.session }),
       device: { findUnique: jest.fn(async () => null) },
     };
@@ -145,7 +147,7 @@ describe('F-12 two refreshes with the same token at the same instant', () => {
       { record: jest.fn(async () => undefined) } as never,
       configService,
     );
-    return { service, row, created, replacedByWrites, refreshToken, security };
+    return { service, row, created, replacedByWrites, refreshToken, security, prisma };
   }
 
   it('rotates exactly once; the other request is answered through the grace path', async () => {
@@ -174,6 +176,17 @@ describe('F-12 two refreshes with the same token at the same instant', () => {
     await h.service.refresh('same-token', META as never);
     expect(h.refreshToken.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: 'rt_1', usedAt: null, revokedAt: null } }),
+    );
+  });
+
+  it('a session revoked (or device revoked) during the refresh is refused', async () => {
+    const h = harness();
+    h.prisma.session.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(h.service.refresh('same-token', META as never)).rejects.toMatchObject({
+      code: ErrorCode.SESSION_EXPIRED,
+    });
+    expect(h.prisma.session.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ id: 'ses_1', status: 'ACTIVE' }) }),
     );
   });
 

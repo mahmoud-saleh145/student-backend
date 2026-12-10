@@ -186,6 +186,15 @@ describe('RedgeVideoProcessor scheduling of work and scratch', () => {
     expect(prepareRedgeTracks).toHaveBeenCalledTimes(1);
   });
 
+  it('does not remux HLS that belongs to a different source revision', async () => {
+    env.REDGE_REMUX_MODE = 'on';
+    const { processor, job, prisma } = setup();
+    prisma.video.findFirst.mockResolvedValueOnce({ ...video(), sourceKey: 'uploads/replaced.mp4' } as never);
+    await processor.process(job);
+    expect(prepareRedgeTracksFromHls).not.toHaveBeenCalled();
+    expect(prepareRedgeTracks).toHaveBeenCalledTimes(1);
+  });
+
   it('defers (retryable, not failed) when the disk cannot hold the next stage, before downloading anything', async () => {
     free = 30 * GiB + 100 * 1024 ** 2;
     const { processor, job, storage, prisma } = setup();
