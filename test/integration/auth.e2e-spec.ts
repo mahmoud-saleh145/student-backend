@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import type { INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { AccountStatus, PrismaClient, UserRole } from '@prisma/client';
@@ -266,6 +267,70 @@ describe('auth', () => {
   // ---------------------------------------------------------------------------
 
   describe('POST /auth/refresh', () => {
+    it('recovers one committed successor after interruptions at 53, 60.8 and 78.3 seconds', async () => {
+      const user = await createUser(prisma);
+      const deviceKey = 'test-recovery-device';
+      const enrolledDevice = await createDevice(prisma, user.id, deviceKey);
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const pub = Buffer.from(publicKey.export({ format: 'jwk' }).x!, 'base64url').toString('hex');
+      const flag = process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED;
+      let loginBody: { refreshToken: string; refreshRecovery: boolean };
+      try {
+        process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED = 'true';
+        const reply = await http(app).post(API + '/auth/login')
+          .set('X-Device-Id', deviceKey).set('X-Device-Platform', 'ios')
+          .set('X-Refresh-Recovery-Key', pub)
+          .send({ phone: user.phone, password: TEST_PASSWORD }).expect(200);
+        loginBody = reply.body.data ?? reply.body;
+      } finally {
+        if (flag === undefined) delete process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED;
+        else process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED = flag;
+      }
+      expect(loginBody.refreshRecovery).toBe(true);
+      const cfg = authConfig();
+      await expect(app.get(JwtService).verifyAsync(loginBody.refreshToken, {
+        secret: cfg.refreshSecret, issuer: cfg.issuer, audience: cfg.audience,
+      })).rejects.toThrow();
+      const operation = randomBytes(16).toString('hex');
+      const tokenHash = createHash('sha256').update(loginBody.refreshToken).digest('hex');
+      const attempt = () => {
+        const nonce = randomBytes(16).toString('hex');
+        const timestamp = Math.floor(Date.now() / 1000);
+        const message = ['student-center:refresh:v1', tokenHash, operation, nonce, timestamp].join('\n');
+        const signature = sign(null, Buffer.from(message), privateKey).toString('hex');
+        return http(app).post(API + '/auth/refresh')
+          .set('X-Device-Id', deviceKey).set('X-Device-Platform', 'ios')
+          .set('X-Refresh-Recovery-Proof', [operation, nonce, timestamp, signature].join('.'))
+          .send({ refreshToken: loginBody.refreshToken });
+      };
+      // Two sends can arrive close together even when the client never receives its first result.
+      const [committed, concurrent] = await Promise.all([attempt().expect(200), attempt().expect(200)]);
+      const issued = (committed.body.data ?? committed.body).refreshToken as string;
+      expect((concurrent.body.data ?? concurrent.body).refreshToken).toBe(issued);
+      expect(issued).toBeTruthy();
+      const predecessor = await prisma.refreshToken.findUniqueOrThrow({ where: { tokenHash } });
+      const rotationAt = predecessor.usedAt!.getTime();
+      const clock = jest.spyOn(Date, 'now');
+      try {
+        for (const delay of [53_000, 60_800, 78_300]) {
+          clock.mockReturnValue(rotationAt + delay);
+          const result = await attempt().expect(200);
+          expect((result.body.data ?? result.body).refreshToken).toBe(issued);
+        }
+        expect(await prisma.session.count({ where: { userId: user.id, status: 'ACTIVE' } })).toBe(1);
+        expect(await prisma.refreshToken.count({ where: { userId: user.id } })).toBe(2);
+        clock.mockReturnValue(rotationAt + 301_000);
+        await attempt().expect(401);
+      } finally {
+        clock.mockRestore();
+      }
+      await prisma.device.update({ where: { id: enrolledDevice.id }, data: { status: 'REVOKED' } });
+      await attempt().expect(401);
+      await prisma.device.update({ where: { id: enrolledDevice.id }, data: { status: 'ACTIVE' } });
+      await prisma.session.update({ where: { id: predecessor.sessionId }, data: { status: 'REVOKED' } });
+      await attempt().expect(401);
+    });
+
     it('leaves the predecessor usable when profile preparation fails', async () => {
       const user = await createUser(prisma);
       const session = await login(app, user.phone);

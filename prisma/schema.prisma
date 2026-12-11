@@ -1184,6 +1184,7 @@ model TeacherProfile {
 // =============================================================================
 
 model Session {
+  refreshRecoveryPublicKey String?
   id        String        @id @default(cuid())
   userId    String
   deviceId  String?
@@ -1212,6 +1213,10 @@ model Session {
 /// forms a chain so reuse of an already-rotated token is detectable — the
 /// classic refresh-token-theft signal — and triggers revocation of the family.
 model RefreshToken {
+  recoveryOperation String?
+  recoveryUntil DateTime?
+  recoveryNonces String[] @default([])
+  recoveryRemaining Int @default(0)
   id           String    @id @default(cuid())
   userId       String
   sessionId    String
