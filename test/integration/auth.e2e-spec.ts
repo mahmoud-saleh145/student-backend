@@ -293,15 +293,16 @@ describe('auth', () => {
       })).rejects.toThrow();
       const operation = randomBytes(16).toString('hex');
       const tokenHash = createHash('sha256').update(loginBody.refreshToken).digest('hex');
-      const attempt = () => {
+      const attempt = (refreshToken = loginBody.refreshToken, refreshOperation = operation) => {
         const nonce = randomBytes(16).toString('hex');
         const timestamp = Math.floor(Date.now() / 1000);
-        const message = ['student-center:refresh:v1', tokenHash, operation, nonce, timestamp].join('\n');
+        const requestTokenHash = createHash('sha256').update(refreshToken).digest('hex');
+        const message = ['student-center:refresh:v1', requestTokenHash, refreshOperation, nonce, timestamp].join('\n');
         const signature = sign(null, Buffer.from(message), privateKey).toString('hex');
         return http(app).post(API + '/auth/refresh')
           .set('X-Device-Id', deviceKey).set('X-Device-Platform', 'ios')
-          .set('X-Refresh-Recovery-Proof', [operation, nonce, timestamp, signature].join('.'))
-          .send({ refreshToken: loginBody.refreshToken });
+          .set('X-Refresh-Recovery-Proof', [refreshOperation, nonce, timestamp, signature].join('.'))
+          .send({ refreshToken });
       };
       // Two sends can arrive close together even when the client never receives its first result.
       const [committed, concurrent] = await Promise.all([attempt().expect(200), attempt().expect(200)]);
@@ -324,11 +325,17 @@ describe('auth', () => {
       } finally {
         clock.mockRestore();
       }
-      await prisma.device.update({ where: { id: enrolledDevice.id }, data: { status: 'REVOKED' } });
+      // Once the client advances the successor, even a fresh valid proof for
+      // the original operation must never return the now-spent successor.
+      const nextOperation = randomBytes(16).toString('hex');
+      await attempt(issued, nextOperation).expect(200);
       await attempt().expect(401);
+
+      await prisma.device.update({ where: { id: enrolledDevice.id }, data: { status: 'REVOKED' } });
+      await attempt(issued, nextOperation).expect(401);
       await prisma.device.update({ where: { id: enrolledDevice.id }, data: { status: 'ACTIVE' } });
       await prisma.session.update({ where: { id: predecessor.sessionId }, data: { status: 'REVOKED' } });
-      await attempt().expect(401);
+      await attempt(issued, nextOperation).expect(401);
     });
 
     it('leaves the predecessor usable when profile preparation fails', async () => {
