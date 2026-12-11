@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { isConfiguredRedgeRoot, publishedRedgeAssetWhere, redgeAssetCanPlay, redgePlaybackRollout } from './redge-availability';
 import {
   AccountStatus,
   ContentStatus,
@@ -339,18 +340,9 @@ export class PlaybackService {
     // check before a grant exists.
     const directRedge = params.delivery === 'redge';
     const automaticRedge = params.delivery === 'auto';
-    const compatibleRedgeClient = params.platform === 'web' &&
-      /Windows NT 10\.0/.test(params.userAgent ?? '') &&
-      /(?:Chrome|Edg)\/\d+/.test(params.userAgent ?? '');
-    let selected = false;
-    let asksRedge = false;
-    if ((directRedge || automaticRedge) && compatibleRedgeClient &&
-        this.config.get<string>('REDGE_WIDEVINE_ENABLED') === 'true') {
-      const rollout = this.config.get<string>('REDGE_ROLLOUT_VIDEO_IDS')?.split(',').map((id) => id.trim()) ?? [];
-      selected = rollout.length > 0 && rollout.every((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id)) && rollout.includes(videoId);
-      const excluded = this.config.get<string>('REDGE_ROLLOUT_EXCLUDED_VIDEO_IDS')?.split(',').some((id) => id.trim() === videoId);
-      asksRedge = !excluded && (selected || this.config.get<string>('REDGE_ROLLOUT_READY') === 'true');
-    }
+    const { eligible: asksRedge, selected } = (directRedge || automaticRedge) && params.platform === 'web'
+      ? redgePlaybackRollout(this.config, videoId, params.userAgent)
+      : { eligible: false, selected: false };
     const mobileMayCarry = video.status !== VideoStatus.READY && mobileLadderCanCarry(video);
     if (video.status !== VideoStatus.READY && !mobileMayCarry && !asksRedge && !directRedge) {
       await this.refuseForVideoStatus(user, video);
@@ -1816,15 +1808,13 @@ export class PlaybackService {
       throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
     }
     const asset = await this.prisma.redgeDashAsset.findFirst({
-      where: { videoId, ...(pinnedId ? { id: pinnedId } : {}), ...(sourceKey !== undefined ? { sourceKey } : {}), status: 'READY', publishedAt: { not: null } },
+      where: publishedRedgeAssetWhere(videoId, sourceKey, pinnedId),
       orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
     });
-    if (!asset || !asset.heights.some((height) => (height === 480 || height === 720) && (maxHeight === null || height <= maxHeight)) ||
-        asset.objectPrefix !== `dash/${videoId}/${asset.id}` || !/^[a-z0-9]{1,16}$/.test(asset.rootId)) {
+    if (!asset || !redgeAssetCanPlay(asset, videoId, maxHeight)) {
       throw new AppException(ErrorCode.VIDEO_NOT_READY);
     }
-    const root = this.config.get<string>(`REDGE_KEY_ROOT_${asset.rootId.toUpperCase()}`) ?? '';
-    if (!/^[A-Za-z0-9_-]{43}$/.test(root) || Buffer.from(root, 'base64url').toString('base64url') !== root) {
+    if (!isConfiguredRedgeRoot(this.config, asset.rootId)) {
       throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
     }
     return asset.id;
