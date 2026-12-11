@@ -24,14 +24,17 @@ import { UsersService } from '../users/users.service';
 
 import type { LoginDto } from './dto/login.dto';
 import type { RegisterDto } from './dto/register.dto';
+import { REFRESH_RECOVERY_SECONDS, readRefreshRecoveryKey, verifyRefreshRecoveryProof } from './refresh-recovery';
 import { PasswordService } from './password.service';
-import { TokenService } from './token.service';
+import { TokenService, proofRefreshAudience } from './token.service';
 
 export interface RequestMeta {
   ip?: string | null;
   userAgent?: string | null;
   requestId?: string | null;
   device: DeviceContext;
+  refreshRecoveryKey?: string;
+  refreshRecoveryProof?: string;
 }
 
 export interface AuthResult {
@@ -39,6 +42,7 @@ export interface AuthResult {
   accessToken: string;
   refreshToken: string;
   expiresIn: number;
+  refreshRecovery?: true;
   /** Device state, so the client can explain a binding problem immediately. */
   device: {
     authorized: boolean;
@@ -335,10 +339,19 @@ export class AuthService {
       userAgent: meta.userAgent,
     });
 
+    const recoveryKey =
+      origin === 'login' &&
+      process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED === 'true' &&
+      user.role === UserRole.STUDENT &&
+      resolution.authorized && resolution.deviceId &&
+      ['android', 'ios'].includes(meta.device.platform ?? '')
+        ? readRefreshRecoveryKey(meta.refreshRecoveryKey)
+        : null;
     const session = await this.prisma.session.create({
       data: {
         userId,
         deviceId: resolution.deviceId,
+        ...(recoveryKey ? { refreshRecoveryPublicKey: recoveryKey } : {}),
         ipAddress: meta.ip ?? null,
         userAgent: meta.userAgent?.slice(0, 500) ?? null,
         appVersion: meta.device.appVersion,
@@ -351,6 +364,7 @@ export class AuthService {
       userId,
       sessionId: session.id,
       role: user.role,
+      refreshProofBound: Boolean(recoveryKey),
     });
 
     await this.prisma.refreshToken.create({
@@ -375,6 +389,7 @@ export class AuthService {
 
     return {
       user: await this.users.toPublicUser(userId),
+      ...(recoveryKey ? { refreshRecovery: true as const } : {}),
       accessToken: issued.accessToken,
       refreshToken: issued.refreshToken,
       expiresIn: issued.expiresIn,
@@ -445,7 +460,13 @@ export class AuthService {
     const stored = await this.prisma.refreshToken.findUnique({
       where: { tokenHash: hash },
       include: {
-        session: { select: { id: true, status: true, deviceId: true } },
+        session: {
+          select: {
+            id: true, status: true, deviceId: true, refreshRecoveryPublicKey: true,
+            device: { select: { id: true, deviceKey: true, status: true } },
+          },
+        },
+        replacedBy: { select: { id: true, tokenHash: true, expiresAt: true } },
         user: {
           select: {
             id: true,
@@ -481,7 +502,20 @@ export class AuthService {
       });
     }
 
-    if (stored.usedAt) {
+    const boundKey = stored.session.refreshRecoveryPublicKey;
+    if ((claims.aud === proofRefreshAudience(this.cfg.audience)) !== Boolean(boundKey)) {
+      throw new AppException(ErrorCode.SESSION_EXPIRED);
+    }
+    const device = stored.session.device;
+    const proofDevice = boundKey && device?.status === DeviceStatus.ACTIVE &&
+      device.deviceKey === meta.device.deviceKey
+      ? { id: device.id, key: device.deviceKey }
+      : null;
+    const proof = boundKey && proofDevice
+      ? verifyRefreshRecoveryProof(boundKey, meta.refreshRecoveryProof, hash)
+      : null;
+
+    if (stored.usedAt && !proof) {
       // Already rotated. This is the single-use guarantee doing its job — but it
       // cannot, on its own, distinguish a stolen token being replayed from one
       // browser firing two requests at the same instant. Both present the same
@@ -495,6 +529,8 @@ export class AuthService {
       const ageSeconds = (Date.now() - stored.usedAt.getTime()) / 1000;
 
       if (ageSeconds <= this.cfg.refreshReuseGraceSeconds) {
+        // An enrolled family must never downgrade to bearer-only recovery.
+        if (boundKey) throw new AppException(ErrorCode.SESSION_EXPIRED);
         return this.reissueFromSuccessor(stored, meta);
       }
 
@@ -513,6 +549,8 @@ export class AuthService {
         message: 'Refresh token already used',
       });
     }
+
+    if (boundKey && !proof) throw new AppException(ErrorCode.SESSION_EXPIRED);
 
     if (stored.expiresAt.getTime() <= Date.now()) {
       throw new AppException(ErrorCode.SESSION_EXPIRED, {
@@ -539,14 +577,53 @@ export class AuthService {
       });
     }
 
+    const successor = stored.usedAt ? stored.replacedBy : null;
+    if (stored.usedAt && (
+      !proof || !proofDevice || !successor || proof.operation !== stored.recoveryOperation ||
+      !stored.recoveryUntil || stored.recoveryUntil.getTime() <= Date.now()
+    )) throw new AppException(ErrorCode.SESSION_EXPIRED);
+
+    const rotationAt = stored.usedAt ?? new Date();
     const issued = await this.tokens.issue({
       userId: user.id,
       sessionId: stored.sessionId,
       role: user.role,
       familyId: stored.familyId,
+      recovery: proof ? {
+        parentId: stored.id,
+        operation: proof.operation,
+        issuedAt: rotationAt,
+        expiresAt: successor?.expiresAt,
+      } : undefined,
     });
 
     const response = await this.prepareRefreshResponse(user.id, issued, meta);
+
+    if (successor && proof && proofDevice) {
+      if (issued.refreshTokenHash !== successor.tokenHash) {
+        throw new AppException(ErrorCode.SESSION_EXPIRED);
+      }
+      await this.prisma.$transaction(async (tx) => {
+        const now = new Date();
+        const accepted = await tx.refreshToken.updateMany({
+          where: {
+            id: stored.id,
+            revokedAt: null,
+            recoveryOperation: proof.operation,
+            recoveryUntil: { gt: now },
+            recoveryRemaining: { gt: 0 },
+            NOT: { recoveryNonces: { has: proof.nonce } },
+            replacedBy: { is: {
+              id: successor.id, usedAt: null, revokedAt: null, expiresAt: { gt: now },
+            } },
+          },
+          data: { recoveryNonces: { push: proof.nonce }, recoveryRemaining: { decrement: 1 } },
+        });
+        if (accepted.count !== 1) throw new AppException(ErrorCode.SESSION_EXPIRED);
+        await this.renewRefreshSession(tx, stored.sessionId, user, undefined, proofDevice);
+      });
+      return response;
+    }
 
     const rotated = await this.prisma.$transaction(async (tx) => {
       // Compare-and-set (audit F-12). `stored` was read outside this
@@ -559,11 +636,17 @@ export class AuthService {
       // re-evaluates `usedAt IS NULL`, and matches nothing.
       const claimed = await tx.refreshToken.updateMany({
         where: { id: stored.id, usedAt: null, revokedAt: null },
-        data: { usedAt: new Date() },
+        data: proof ? {
+          usedAt: rotationAt,
+          recoveryOperation: proof.operation,
+          recoveryUntil: new Date(rotationAt.getTime() + REFRESH_RECOVERY_SECONDS * 1000),
+          recoveryNonces: [proof.nonce],
+          recoveryRemaining: 31,
+        } : { usedAt: new Date() },
       });
       if (claimed.count !== 1) return false;
 
-      await this.renewRefreshSession(tx, stored.sessionId, user, issued.refreshExpiresAt);
+      await this.renewRefreshSession(tx, stored.sessionId, user, issued.refreshExpiresAt, proofDevice ?? undefined);
 
       const next = await tx.refreshToken.create({
         data: {
@@ -739,7 +822,8 @@ export class AuthService {
     tx: Prisma.TransactionClient,
     sessionId: string,
     user: { id: string; role: UserRole; status: AccountStatus; credentialsChangedAt: Date },
-    expiresAt: Date,
+    expiresAt: Date | undefined,
+    proofDevice?: { id: string; key: string },
   ): Promise<void> {
     // A profile lookup can race a revocation. Update only the still-active
     // session and roll back any token writes if authorization has changed.
@@ -748,6 +832,10 @@ export class AuthService {
         id: sessionId,
         userId: user.id,
         status: SessionStatus.ACTIVE,
+        ...(proofDevice ? {
+          expiresAt: { gt: new Date() },
+          device: { is: { id: proofDevice.id, deviceKey: proofDevice.key, status: DeviceStatus.ACTIVE } },
+        } : {}),
         OR: [
           { deviceId: null },
           { device: { is: { status: { not: DeviceStatus.REVOKED } } } },
@@ -759,7 +847,7 @@ export class AuthService {
           credentialsChangedAt: user.credentialsChangedAt,
         },
       },
-      data: { lastSeenAt: new Date(), expiresAt },
+      data: { lastSeenAt: new Date(), ...(expiresAt ? { expiresAt } : {}) },
     });
     if (updated.count !== 1) {
       throw new AppException(ErrorCode.SESSION_EXPIRED, { message: 'Session revoked' });

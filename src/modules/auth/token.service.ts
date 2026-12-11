@@ -13,6 +13,7 @@ export interface AccessTokenClaims {
 }
 
 export interface RefreshTokenClaims {
+  aud?: string;
   sub: string;
   sid: string;
   /** Rotation family; reuse detection revokes the whole family. */
@@ -41,6 +42,8 @@ export interface IssuedTokens {
  * Refresh tokens are stored only as SHA-256 hashes. A database dump therefore
  * does not hand an attacker usable sessions.
  */
+export const proofRefreshAudience = (audience: string): string => audience + ':refresh-proof-v1';
+
 @Injectable()
 export class TokenService {
   private readonly auth: AuthConfig;
@@ -57,9 +60,19 @@ export class TokenService {
     sessionId: string;
     role: UserRole;
     familyId?: string;
+    refreshProofBound?: boolean;
+    recovery?: { parentId: string; operation: string; issuedAt: Date; expiresAt?: Date };
   }): Promise<IssuedTokens> {
     const familyId = params.familyId ?? randomUUID();
-    const jti = randomUUID();
+    const recovery = params.recovery;
+    const jti = recovery
+      ? createHash('sha256').update('student-center:refresh-successor:v1:')
+          .update(recovery.parentId).update(':').update(recovery.operation).digest('hex')
+      : randomUUID();
+    const iat = Math.floor((recovery?.issuedAt.getTime() ?? Date.now()) / 1000);
+    const exp = recovery?.expiresAt
+      ? Math.floor(recovery.expiresAt.getTime() / 1000)
+      : iat + this.auth.refreshTtl;
 
     const accessToken = await this.jwt.signAsync(
       { sub: params.userId, sid: params.sessionId, role: params.role },
@@ -72,12 +85,18 @@ export class TokenService {
     );
 
     const refreshToken = await this.jwt.signAsync(
-      { sub: params.userId, sid: params.sessionId, fam: familyId, jti },
+      {
+        sub: params.userId, sid: params.sessionId, fam: familyId, jti,
+        ...(recovery ? { iat, exp } : {}),
+      },
       {
         secret: this.auth.refreshSecret,
-        expiresIn: this.auth.refreshTtl,
+        ...(recovery ? {} : { expiresIn: this.auth.refreshTtl }),
         issuer: this.auth.issuer,
-        audience: this.auth.audience,
+        // A pre-recovery server must reject proof-bound tokens on rollback.
+        audience: (params.refreshProofBound || recovery)
+          ? proofRefreshAudience(this.auth.audience)
+          : this.auth.audience,
       },
     );
 
@@ -85,7 +104,7 @@ export class TokenService {
       accessToken,
       refreshToken,
       expiresIn: this.auth.accessTtl,
-      refreshExpiresAt: new Date(Date.now() + this.auth.refreshTtl * 1000),
+      refreshExpiresAt: new Date(recovery ? exp * 1000 : Date.now() + this.auth.refreshTtl * 1000),
       refreshTokenHash: TokenService.hashToken(refreshToken),
       familyId,
       jti,
@@ -96,7 +115,7 @@ export class TokenService {
     return this.jwt.verifyAsync<RefreshTokenClaims>(token, {
       secret: this.auth.refreshSecret,
       issuer: this.auth.issuer,
-      audience: this.auth.audience,
+      audience: [this.auth.audience, proofRefreshAudience(this.auth.audience)],
     });
   }
 
