@@ -13,7 +13,7 @@ describe('Redge playback grants against PostgreSQL and Redis', () => {
   afterEach(() => jest.restoreAllMocks());
   afterAll(shutdownTestApp);
 
-  it('renews the same play and denies foreign and revoked licence requests before dispatch', async () => {
+  it('keeps one play across repeated renewals and denies expired, foreign, and revoked grants', async () => {
     const { app, prisma } = await bootstrapTestApp();
     const config = app.get(ConfigService);
     const originalGet = config.get.bind(config);
@@ -71,21 +71,41 @@ describe('Redge playback grants against PostgreSQL and Redis', () => {
     const ticketId = first.body.data.ticketId as string;
     const initial = await prisma.playbackTicket.findUniqueOrThrow({ where: { id: ticketId } });
     expect(initial.playId).toBeTruthy();
-    const before = await prisma.videoPlay.count({ where: { userId: student.id, videoId } });
-    await prisma.playbackTicket.update({ where: { id: ticketId }, data: { expiresAt: new Date(Date.now() + 5_000) } });
-    const heartbeat = await http(app).post(`${API}/playback/tickets/${ticketId}/heartbeat`).set(headers)
-      .send({ positionSeconds: 0, watchedDeltaSeconds: 0 }).expect(200);
-    const nextId = heartbeat.body.data.ticket.ticketId as string;
-    const rotated = await prisma.playbackTicket.findUniqueOrThrow({ where: { id: nextId } });
-    expect(rotated).toMatchObject({ playId: initial.playId, rotatedFromId: ticketId, redgeAssetId: generationId });
-    expect(await prisma.videoPlay.count({ where: { userId: student.id, videoId } })).toBe(before);
+    const plays = () => prisma.videoPlay.findMany({
+      where: { userId: student.id, videoId }, select: { id: true, attemptNumber: true },
+    });
+    expect(await plays()).toEqual([{ id: initial.playId, attemptNumber: 1 }]);
+
+    let currentId = ticketId;
+    for (let rotation = 0; rotation < 2; rotation++) {
+      const previousId = currentId;
+      await prisma.playbackTicket.update({
+        where: { id: previousId }, data: { expiresAt: new Date(Date.now() + 5_000) },
+      });
+      const heartbeat = await http(app).post(`${API}/playback/tickets/${previousId}/heartbeat`).set(headers)
+        .send({ positionSeconds: rotation, watchedDeltaSeconds: rotation }).expect(200);
+      currentId = heartbeat.body.data.ticket.ticketId as string;
+      expect(currentId).not.toBe(previousId);
+      const rotated = await prisma.playbackTicket.findUniqueOrThrow({ where: { id: currentId } });
+      expect(rotated).toMatchObject({
+        status: 'ACTIVE', playId: initial.playId, rotatedFromId: previousId, redgeAssetId: generationId,
+        sessionId: initial.sessionId, deviceId: initial.deviceId,
+      });
+      expect(await plays()).toEqual([{ id: initial.playId, attemptNumber: 1 }]);
+    }
 
     const fetcher = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Outbound requests disabled in grant tests'));
     try {
       const challenge = { videoId, kind: 'certificate', payload: 'CAQ=' };
-      await http(app).post(`${API}/playback/tickets/${nextId}/widevine`).set(foreign).send(challenge).expect(403);
-      await prisma.playbackTicket.update({ where: { id: nextId }, data: { status: 'REVOKED' } });
-      await http(app).post(`${API}/playback/tickets/${nextId}/widevine`).set(headers).send(challenge).expect(403);
+      const license = (id: string, auth: typeof headers) =>
+        http(app).post(`${API}/playback/tickets/${id}/widevine`).set(auth).send(challenge);
+      await license(currentId, foreign).expect(403);
+      await prisma.playbackTicket.update({
+        where: { id: ticketId }, data: { expiresAt: new Date(Date.now() - 1_000) },
+      });
+      await license(ticketId, headers).expect(403);
+      await http(app).post(`${API}/auth/logout`).set(headers).expect(200);
+      await license(currentId, headers).expect(401);
       expect(fetcher).not.toHaveBeenCalled();
     } finally {
       fetcher.mockRestore();

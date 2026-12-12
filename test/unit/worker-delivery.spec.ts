@@ -342,8 +342,20 @@ it('sends production DASH verification as a signed POST with no identifiers in t
   const key = 'dash/video/generation/video-480.mp4';
   const e = { ...env(), MEDIA: r2({ [key]: BYTES }), EDGE_LIVENESS_SECRET: 'fixture-secret' };
   const url = await sign({ objectKey: key, tid: 'ticket' });
-  apiFetch.mockResolvedValue(new Response('{"live":false}'));
-  expect((await hit(url, {}, e)).status).toBe(403);
+  const expired = await hit(await sign({ objectKey: key, tid: 'ticket', ttl: -1 }), {}, e);
+  expect(expired.status).toBe(403);
+  expect(expired.headers.get('x-deny-reason')).toBe('expired');
+  expect(apiFetch).not.toHaveBeenCalled();
+
+  apiFetch.mockResolvedValueOnce(new Response('{"live":false}'));
+  const nonLive = await hit(url, {}, e);
+  expect(nonLive.status).toBe(403);
+  expect(nonLive.headers.get('x-deny-reason')).toBe('ticket_unverifiable');
+
+  apiFetch.mockResolvedValueOnce(new Response('{}'));
+  const unknown = await hit(url, {}, e);
+  expect(unknown.status).toBe(503);
+  expect(unknown.headers.get('x-deny-reason')).toBe('ticket_unverifiable');
   expect(e.MEDIA.get).not.toHaveBeenCalled();
   const [target, init] = apiFetch.mock.calls[0];
   expect(new URL(String(target)).pathname).toBe('/api/v1/playback/redge/edge-state');
