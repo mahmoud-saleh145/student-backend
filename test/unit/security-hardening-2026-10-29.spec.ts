@@ -107,7 +107,17 @@ describe('F-12 two refreshes with the same token at the same instant', () => {
 
     const prisma = {
       refreshToken,
-      session: { update: jest.fn(async () => ({})), updateMany: jest.fn(async () => ({ count: 0 })) },
+      session: {
+        update: jest.fn(async () => ({})),
+        updateMany: jest.fn(async ({ where }: { where: Record<string, unknown> }) => ({
+          count:
+            where.id === row.sessionId &&
+            where.userId === row.userId &&
+            where.status === SessionStatus.ACTIVE
+              ? 1
+              : 0,
+        })),
+      },
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ refreshToken, session: prisma.session }),
       device: { findUnique: jest.fn(async () => null) },
     };
