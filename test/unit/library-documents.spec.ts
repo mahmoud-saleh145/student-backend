@@ -34,6 +34,7 @@ interface Options {
   partStatus?: ContentStatus;
   materialStatus?: ContentStatus;
   role?: UserRole;
+  showBrandWatermark?: boolean;
 }
 
 function build(options: Options = {}) {
@@ -43,6 +44,7 @@ function build(options: Options = {}) {
     objectKey: 'library/secret-object-key.pdf',
     mimeType: 'application/pdf',
     pageCount: 42,
+    showBrandWatermark: options.showBrandWatermark ?? true,
     isPreview: options.isPreview ?? false,
     status: options.partStatus ?? ContentStatus.PUBLISHED,
     isActive: true,
@@ -143,10 +145,12 @@ describe('with an entitlement', () => {
     });
   });
 
-  it('carries a watermark identifying the reader', async () => {
-    const { service } = build({ entitlement: { id: 'le_1', revokedAt: null } });
+  it.each([true, false])('keeps the reader identity when branded artwork is %s', async (showBrandWatermark) => {
+    const { service } = build({ entitlement: { id: 'le_1', revokedAt: null }, showBrandWatermark });
 
     const ticket = await open(service);
+
+    expect(ticket.showBrandWatermark).toBe(showBrandWatermark);
 
     expect(ticket.watermark.primary).toBe('Mahmoud Saleh');
     expect(ticket.watermark.secondary).toContain('ID: ');

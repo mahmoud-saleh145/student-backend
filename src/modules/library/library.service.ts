@@ -892,6 +892,7 @@ export class LibraryService {
         sizeBytes: part.sizeBytes === null ? null : Number(part.sizeBytes),
         pageCount: part.pageCount,
         isPreview: part.isPreview,
+        showBrandWatermark: part.showBrandWatermark,
         // Never the object key.
         hasDocument: !!part.objectKey,
         thumbnailKey: part.thumbnailKey,
@@ -1449,6 +1450,7 @@ export class LibraryService {
       sizeBytes?: number;
       pageCount?: number;
       isPreview?: boolean;
+      showBrandWatermark?: boolean;
       sortOrder?: number;
       thumbnailKey?: string | null;
     },
@@ -1491,6 +1493,7 @@ export class LibraryService {
           sizeBytes: BigInt(sizeBytes),
           pageCount: input.pageCount ?? null,
           isPreview: input.isPreview ?? false,
+          showBrandWatermark: input.showBrandWatermark ?? false,
           thumbnailKey: input.thumbnailKey ?? null,
           uploadedById: actor.id,
         },
@@ -1503,7 +1506,12 @@ export class LibraryService {
       action: AuditAction.CREATE,
       entity: 'library_part',
       entityId: part.id,
-      after: { materialId, title: part.title, price: Number(part.price) },
+      after: {
+        materialId,
+        title: part.title,
+        price: Number(part.price),
+        showBrandWatermark: part.showBrandWatermark,
+      },
     });
 
     // Background re-encoding of heavy scans (when enabled); never blocks or fails this call.
@@ -1530,6 +1538,7 @@ export class LibraryService {
       status: ContentStatus;
       isActive: boolean;
       isPreview: boolean;
+      showBrandWatermark: boolean;
       objectKey: string;
       mimeType: string | null;
       sizeBytes: number | null;
@@ -1589,6 +1598,7 @@ export class LibraryService {
         price: Number(part.price),
         isActive: part.isActive,
         status: part.status,
+        showBrandWatermark: part.showBrandWatermark,
         documentReplaced: !!input.objectKey && input.objectKey !== part.objectKey,
       },
       after: { ...input, objectKey: input.objectKey ? '«changed»' : undefined },
