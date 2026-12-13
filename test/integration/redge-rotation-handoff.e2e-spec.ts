@@ -193,4 +193,31 @@ describe('Redge ticket rotation hand-off at the media edge', () => {
     // A rotation is the middle of one play, never a new one.
     expect(await prisma.videoPlay.count()).toBe(plays);
   });
+
+  // The database itself refuses one of the two rotation writes. Whichever one
+  // fails, neither may stay: no orphan successor, no released predecessor.
+  it.each([
+    ['the successor insert', 'BEFORE INSERT', 'NEW."rotatedFromId" IS NOT NULL'],
+    ['the predecessor release', 'BEFORE UPDATE', `NEW.status = 'RELEASED' AND OLD.status = 'ACTIVE'`],
+  ])('rolls back both rotation writes when %s fails in PostgreSQL', async (_label, timing, condition) => {
+    const { prisma, ticketId, edge, heartbeat } = await fixture();
+    const plays = await prisma.videoPlay.count();
+    await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION rotation_fault() RETURNS trigger AS $$
+      BEGIN IF ${condition} THEN RAISE EXCEPTION 'injected rotation fault'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+    await prisma.$executeRawUnsafe(
+      `CREATE TRIGGER rotation_fault ${timing} ON playback_tickets FOR EACH ROW EXECUTE FUNCTION rotation_fault()`);
+    try {
+      await heartbeat(ticketId).expect(500);
+      expect(await prisma.playbackTicket.findUniqueOrThrow({ where: { id: ticketId } }))
+        .toMatchObject({ status: 'ACTIVE', releasedAt: null });
+      expect(await prisma.playbackTicket.count({ where: { rotatedFromId: ticketId } })).toBe(0);
+      expect(await edge(ticketId)).toEqual({ status: 200, live: true });
+    } finally {
+      await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS rotation_fault ON playback_tickets');
+      await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS rotation_fault()');
+    }
+    const retry = await heartbeat(ticketId).expect(200);
+    expect(retry.body.data.ticket?.ticketId).toBeTruthy();
+    expect(await prisma.videoPlay.count()).toBe(plays);
+  });
 });
