@@ -76,6 +76,8 @@ function buildPlayback(options: { expiresInMs?: number } = {}) {
     videoPlay: { update: jest.fn(async () => ({})), create: jest.fn(async () => ({ id: 'play_1' })) },
     video: { findFirst: jest.fn(async () => ticket.video), update: jest.fn(async () => ({})) },
     enrollment: { updateMany: jest.fn(async () => ({ count: 1 })) },
+    // A rotation writes the successor and releases the predecessor in one batch.
+    $transaction: jest.fn(async (operations: readonly unknown[]) => Promise.all(operations)),
   };
 
   const redis = {

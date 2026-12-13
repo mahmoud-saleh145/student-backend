@@ -731,7 +731,7 @@ export class PlaybackService {
       }),
     ]);
 
-    const ticket = await this.prisma.playbackTicket.create({
+    const create = this.prisma.playbackTicket.create({
       data: {
         userId: user.id,
         videoId: video.id,
@@ -754,6 +754,22 @@ export class PlaybackService {
         ...(plan.delivery === 'redge' ? { redgeAssetId: plan.assetId } : {}),
       },
     });
+
+    // A rotation writes the successor and releases the predecessor in ONE
+    // transaction. Releasing first (as this used to) left a gap of a few hundred
+    // milliseconds in which the predecessor was RELEASED with no successor yet,
+    // so the media edge refused its still-valid segment URLs (403), and a
+    // failed mint left the student with no live grant at all. Atomically, every
+    // reader sees either the live predecessor or the hand-off pair.
+    const ticket = params.rotatedFromId
+      ? (await this.prisma.$transaction([
+          create,
+          this.prisma.playbackTicket.update({
+            where: { id: params.rotatedFromId },
+            data: { status: PlaybackTicketStatus.RELEASED, releasedAt: new Date() },
+          }),
+        ]))[0]
+      : await create;
 
     // Remembered for rotation (see heartbeat). Best effort: if Redis is down a
     // rotation falls back to the previous behaviour (no platform hint).
@@ -1700,11 +1716,8 @@ export class PlaybackService {
       // about four minutes in and playback failed.
       const delivery = await this.readTicketDelivery(ticket.id);
 
-      await this.prisma.playbackTicket.update({
-        where: { id: ticket.id },
-        data: { status: PlaybackTicketStatus.RELEASED, releasedAt: new Date() },
-      });
-
+      // mintTicket releases this ticket in the same transaction that writes
+      // its successor (see there), never before it.
       const rotated = await this.mintTicket({
         user: params.user,
         video: ticket.video,
