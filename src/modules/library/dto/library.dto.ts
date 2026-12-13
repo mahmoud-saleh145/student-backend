@@ -17,6 +17,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 
@@ -229,6 +230,11 @@ export class CreateLibraryPartDto {
   @ApiPropertyOptional() @IsOptional() @Type(() => Number) @IsInt() @Min(0) sizeBytes?: number;
   @ApiPropertyOptional() @IsOptional() @Type(() => Number) @IsInt() @Min(0) pageCount?: number;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() isPreview?: boolean;
+
+  @ApiPropertyOptional({ type: Boolean })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsBoolean()
+  showBrandWatermark?: boolean;
   @ApiPropertyOptional() @IsOptional() @Type(() => Number) @IsInt() @Min(1) sortOrder?: number;
 
   /**
@@ -258,6 +264,11 @@ export class UpdateLibraryPartDto {
   @ApiPropertyOptional({ enum: ContentStatus }) @IsOptional() @IsEnum(ContentStatus) status?: ContentStatus;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() isActive?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() isPreview?: boolean;
+
+  @ApiPropertyOptional({ type: Boolean })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsBoolean()
+  showBrandWatermark?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(512) objectKey?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) mimeType?: string;
   @ApiPropertyOptional() @IsOptional() @Type(() => Number) @IsInt() @Min(0) pageCount?: number;

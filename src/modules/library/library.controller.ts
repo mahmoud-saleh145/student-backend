@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -143,6 +144,7 @@ export class LibraryController {
 
   @Post('parts/:partId/open')
   @StudentOnly()
+  @Header('Cache-Control', 'no-store')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Open a purchased document',

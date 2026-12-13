@@ -40,6 +40,7 @@ export interface LibraryDocumentTicket {
   mimeType: string | null;
   pageCount: number | null;
   expiresAt: string;
+  showBrandWatermark: boolean;
   watermark: {
     primary: string;
     secondary: string;
@@ -229,6 +230,7 @@ export class LibraryDocumentsService {
       objectKey: string;
       mimeType: string | null;
       pageCount: number | null;
+      showBrandWatermark: boolean;
     },
     user: AuthenticatedUser,
     prefix: typeof LIBRARY_OWNED_TICKET_PREFIX | typeof LIBRARY_PREVIEW_TICKET_PREFIX,
@@ -258,6 +260,7 @@ export class LibraryDocumentsService {
       mimeType: part.mimeType,
       pageCount: part.pageCount,
       expiresAt: expiresAt.toISOString(),
+      showBrandWatermark: part.showBrandWatermark,
       watermark: {
         primary: profile.fullName,
         secondary: `ID: ${user.id.slice(-8).toUpperCase()}`,

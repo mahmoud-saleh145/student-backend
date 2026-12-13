@@ -640,6 +640,9 @@ model LibraryPart {
   sizeBytes BigInt?
   pageCount Int?
 
+  /// Whether readers draw the optional Student Center artwork over this PDF.
+  showBrandWatermark Boolean @default(false)
+
   /// Part-specific thumbnail in R2. Null falls back to the material's
   /// coverKey, and then to the library default-thumbnail setting. Resolution
   /// happens in the service, never by writing the default onto the row — an

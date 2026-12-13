@@ -542,20 +542,21 @@ describe('T2: one DRM verification per ticket, and none reused across requests',
   it('a pass gone stale inside one slow request is not trusted: the gate runs again and sees the change', async () => {
     const w = world({ attachments: shared, row: { drmRequested: true, drmVerifiedAt: new Date() } });
     const gate = jest.spyOn(w.drmVerification, 'ensurePlayable');
-    // The release write is slow (11 s > the 10 s pass lifetime) and, meanwhile,
-    // the asset stops verifying.
-    w.prisma.playbackTicket.update.mockImplementation(async (a: { data: Row }) => {
-      // Only the release of the live ticket (the beat's own position write is
-      // also an update, and comes before the gate).
-      if (a.data.status === 'RELEASED') {
-        skewMs += 11_000;
-        Object.assign(w.video, { drmVerifiedAt: null, drmBlockedReason: 'NOT_VERIFIED: manifest 404' });
-      }
-      return {};
+    // The step between the beat's gate and the mint (reading the grant's
+    // delivery) is slow (11 s > the 10 s pass lifetime) and, meanwhile, the
+    // asset stops verifying. The live ticket is released only together with
+    // its successor, so nothing in that gap writes.
+    const playback = w.playback as unknown as { readTicketDelivery: (id: string) => Promise<unknown> };
+    const readDelivery = playback.readTicketDelivery.bind(playback);
+    jest.spyOn(playback, 'readTicketDelivery').mockImplementation(async (id: string) => {
+      skewMs += 11_000;
+      Object.assign(w.video, { drmVerifiedAt: null, drmBlockedReason: 'NOT_VERIFIED: manifest 404' });
+      return readDelivery(id);
     });
     await expect(w.heartbeat(onDestination, 5 * 1000)).rejects.toMatchObject({ details: { drmState: 'NOT_VERIFIED' } });
     expect(gate).toHaveBeenCalledTimes(2);
     expect(w.tickets).toHaveLength(0);
+    expect(w.ticketUpdates().filter((u) => u.data.status === 'RELEASED')).toEqual([]);
     expect(w.signLicence).not.toHaveBeenCalled();
   });
 
