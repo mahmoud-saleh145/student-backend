@@ -166,6 +166,8 @@ function meta(req: Request): RequestMeta {
     ip: req.ip ?? null,
     userAgent: req.header('user-agent') ?? null,
     requestId: req.requestId ?? null,
+    refreshRecoveryKey: req.header('x-refresh-recovery-key'),
+    refreshRecoveryProof: req.header('x-refresh-recovery-proof'),
     device: (req.deviceContext ?? emptyDevice()) as DeviceContext,
   };
 }
