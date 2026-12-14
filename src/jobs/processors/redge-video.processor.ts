@@ -71,6 +71,10 @@ export class RedgeVideoProcessor extends WorkerHost {
     const cfg = this.config.getOrThrow<VideoConfig>('video');
     const packager = this.config.get<string>('REDGE_PACKAGER_PATH');
     const root = this.config.get<string>(`REDGE_KEY_ROOT_${asset.rootId.toUpperCase()}`) ?? '';
+    // A generation keeps the root it was created under. A worker missing that
+    // root must not claim it: retrying later on a correctly configured worker
+    // is safe, while failing it would strand an otherwise valid generation.
+    if (!root) throw new Error(`Redge key root "${asset.rootId}" is not configured on this worker`);
     const claimed = await this.prisma.redgeDashAsset.updateMany({
       where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'PROCESSING' },
     });

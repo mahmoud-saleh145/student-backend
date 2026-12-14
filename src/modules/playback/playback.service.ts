@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { isConfiguredRedgeRoot, publishedRedgeAssetWhere, redgeAssetCanPlay, redgePlaybackRollout } from './redge-availability';
 import {
   AccountStatus,
   ContentStatus,
@@ -339,18 +340,9 @@ export class PlaybackService {
     // check before a grant exists.
     const directRedge = params.delivery === 'redge';
     const automaticRedge = params.delivery === 'auto';
-    const compatibleRedgeClient = params.platform === 'web' &&
-      /Windows NT 10\.0/.test(params.userAgent ?? '') &&
-      /(?:Chrome|Edg)\/\d+/.test(params.userAgent ?? '');
-    let selected = false;
-    let asksRedge = false;
-    if ((directRedge || automaticRedge) && compatibleRedgeClient &&
-        this.config.get<string>('REDGE_WIDEVINE_ENABLED') === 'true') {
-      const rollout = this.config.get<string>('REDGE_ROLLOUT_VIDEO_IDS')?.split(',').map((id) => id.trim()) ?? [];
-      selected = rollout.length > 0 && rollout.every((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id)) && rollout.includes(videoId);
-      const excluded = this.config.get<string>('REDGE_ROLLOUT_EXCLUDED_VIDEO_IDS')?.split(',').some((id) => id.trim() === videoId);
-      asksRedge = !excluded && (selected || this.config.get<string>('REDGE_ROLLOUT_READY') === 'true');
-    }
+    const { eligible: asksRedge, selected } = (directRedge || automaticRedge) && params.platform === 'web'
+      ? redgePlaybackRollout(this.config, videoId, params.userAgent)
+      : { eligible: false, selected: false };
     const mobileMayCarry = video.status !== VideoStatus.READY && mobileLadderCanCarry(video);
     if (video.status !== VideoStatus.READY && !mobileMayCarry && !asksRedge && !directRedge) {
       await this.refuseForVideoStatus(user, video);
@@ -739,7 +731,7 @@ export class PlaybackService {
       }),
     ]);
 
-    const ticket = await this.prisma.playbackTicket.create({
+    const create = this.prisma.playbackTicket.create({
       data: {
         userId: user.id,
         videoId: video.id,
@@ -762,6 +754,22 @@ export class PlaybackService {
         ...(plan.delivery === 'redge' ? { redgeAssetId: plan.assetId } : {}),
       },
     });
+
+    // A rotation writes the successor and releases the predecessor in ONE
+    // transaction. Releasing first (as this used to) left a gap of a few hundred
+    // milliseconds in which the predecessor was RELEASED with no successor yet,
+    // so the media edge refused its still-valid segment URLs (403), and a
+    // failed mint left the student with no live grant at all. Atomically, every
+    // reader sees either the live predecessor or the hand-off pair.
+    const ticket = params.rotatedFromId
+      ? (await this.prisma.$transaction([
+          create,
+          this.prisma.playbackTicket.update({
+            where: { id: params.rotatedFromId },
+            data: { status: PlaybackTicketStatus.RELEASED, releasedAt: new Date() },
+          }),
+        ]))[0]
+      : await create;
 
     // Remembered for rotation (see heartbeat). Best effort: if Redis is down a
     // rotation falls back to the previous behaviour (no platform hint).
@@ -1708,11 +1716,8 @@ export class PlaybackService {
       // about four minutes in and playback failed.
       const delivery = await this.readTicketDelivery(ticket.id);
 
-      await this.prisma.playbackTicket.update({
-        where: { id: ticket.id },
-        data: { status: PlaybackTicketStatus.RELEASED, releasedAt: new Date() },
-      });
-
+      // mintTicket releases this ticket in the same transaction that writes
+      // its successor (see there), never before it.
       const rotated = await this.mintTicket({
         user: params.user,
         video: ticket.video,
@@ -1816,15 +1821,13 @@ export class PlaybackService {
       throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
     }
     const asset = await this.prisma.redgeDashAsset.findFirst({
-      where: { videoId, ...(pinnedId ? { id: pinnedId } : {}), ...(sourceKey !== undefined ? { sourceKey } : {}), status: 'READY', publishedAt: { not: null } },
+      where: publishedRedgeAssetWhere(videoId, sourceKey, pinnedId),
       orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
     });
-    if (!asset || !asset.heights.some((height) => (height === 480 || height === 720) && (maxHeight === null || height <= maxHeight)) ||
-        asset.objectPrefix !== `dash/${videoId}/${asset.id}` || !/^[a-z0-9]{1,16}$/.test(asset.rootId)) {
+    if (!asset || !redgeAssetCanPlay(asset, videoId, maxHeight)) {
       throw new AppException(ErrorCode.VIDEO_NOT_READY);
     }
-    const root = this.config.get<string>(`REDGE_KEY_ROOT_${asset.rootId.toUpperCase()}`) ?? '';
-    if (!/^[A-Za-z0-9_-]{43}$/.test(root) || Buffer.from(root, 'base64url').toString('base64url') !== root) {
+    if (!isConfiguredRedgeRoot(this.config, asset.rootId)) {
       throw new AppException(ErrorCode.VIDEO_UNAVAILABLE);
     }
     return asset.id;

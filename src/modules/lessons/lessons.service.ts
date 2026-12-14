@@ -1,4 +1,5 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
   AuditAction,
   ContentStatus,
@@ -13,6 +14,7 @@ import { PrismaService, notDeleted } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { CourseAccessService } from '../courses/course-access.service';
 import { CoursesService } from '../courses/courses.service';
+import { isConfiguredRedgeRoot, publishedRedgeAssetWhere, redgeAssetCanPlay, redgePlaybackRollout } from '../playback/redge-availability';
 import { NewVideoAnnouncer } from '../videos/new-video-announcer.service';
 import { studentFacingVideoStatus } from '../videos/pipeline-state';
 import { orderSharedLectureCandidates } from '../videos/shared-lecture-order';
@@ -30,6 +32,8 @@ import {
  * is no field on the response that can be turned into a playable URL — that
  * requires a separate, authorized ticket request.
  */
+type LessonClient = { mobileHls: boolean; redgeUserAgent?: string | null };
+
 @Injectable()
 export class LessonsService {
   private readonly logger = new Logger(LessonsService.name);
@@ -41,18 +45,30 @@ export class LessonsService {
     private readonly audit: AuditService,
     // Optional so the tests that build this service positionally keep working.
     @Optional() private readonly announcer?: NewVideoAnnouncer,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   // ---------------------------------------------------------------------------
   // Student read
   // ---------------------------------------------------------------------------
 
+  private async hasPlayableRedgeGeneration(video: { id: string; sourceKey: string | null }, userAgent?: string | null) {
+    if (!this.config || !userAgent || !redgePlaybackRollout(this.config, video.id, userAgent).eligible) return false;
+
+    const asset = await this.prisma.redgeDashAsset.findFirst({
+      where: publishedRedgeAssetWhere(video.id, video.sourceKey),
+      orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
+      select: { id: true, objectPrefix: true, rootId: true, heights: true },
+    });
+    return !!asset && redgeAssetCanPlay(asset, video.id, null) && isConfiguredRedgeRoot(this.config, asset.rootId);
+  }
+
   /**
    * `client.mobileHls` says the caller is a native app that the mobile HLS
    * pipeline serves. It changes exactly one thing: which `video.status` is
    * reported (see `studentFacingVideoStatus`). Access is not affected.
    */
-  async detail(lessonId: string, userId: string, role: UserRole, client: { mobileHls: boolean } = { mobileHls: false }) {
+  async detail(lessonId: string, userId: string, role: UserRole, client: LessonClient = { mobileHls: false }) {
     const lesson = await this.prisma.lesson.findFirst({
       where: { id: lessonId, ...notDeleted },
       include: {
@@ -151,6 +167,10 @@ export class LessonsService {
     // informational for the client; authorisation is decided at ticket time
     // against the resolved lesson, never from this flag.
     const videoReused = video !== null && owned === null;
+    const videoStatus = video ? studentFacingVideoStatus(video, client) : null;
+    const redgeReady = video && role === UserRole.STUDENT && videoStatus !== VideoStatus.READY &&
+      video.status !== VideoStatus.ARCHIVED && video.status !== VideoStatus.UPLOADING &&
+      await this.hasPlayableRedgeGeneration(video, client.redgeUserAgent);
 
     return {
       id: lesson.id,
@@ -178,10 +198,8 @@ export class LessonsService {
             availableQualities: video.renditions.map((r) => `${r.height}p`),
             hasCaptions: video.captions.length > 0,
             captionLanguages: video.captions.map((c) => c.language),
-            // The apps show "Watch" only when this is READY. A native app is
-            // told READY when its own ladder can play the lecture even though
-            // the Gumlet asset cannot; everyone else gets the raw state.
-            status: studentFacingVideoStatus(video, client),
+            // Show Watch when this client's independent web or mobile rendition is available.
+            status: redgeReady ? VideoStatus.READY : videoStatus,
             /**
              * True when this lecture is showing a file uploaded elsewhere. The
              * SAME asset, not a copy: the id above is the real video id, so the
@@ -265,7 +283,7 @@ export class LessonsService {
     userId: string,
     role: UserRole,
     lessonId?: string,
-    client: { mobileHls: boolean } = { mobileHls: false },
+    client: LessonClient = { mobileHls: false },
   ) {
     const video = await this.prisma.video.findFirst({
       where: { id: videoId, ...notDeleted },

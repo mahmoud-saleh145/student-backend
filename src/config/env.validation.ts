@@ -259,6 +259,8 @@ export class EnvironmentVariables {
   @IsOptional() @IsString() REDGE_ROLLOUT_EXCLUDED_VIDEO_IDS?: string;
   @IsOptional() @IsString() REDGE_WIDEVINE_AUTH_CODE?: string;
   @IsOptional() @IsString() REDGE_KEY_ROOT_R1?: string;
+  /** Root new Redge generations use (default r1). Its secret is REDGE_KEY_ROOT_<ID>. */
+  @IsOptional() @Matches(/^[a-zA-Z0-9]{1,16}$/) REDGE_ACTIVE_KEY_ROOT_ID?: string;
   @IsOptional() @IsString() REDGE_KEY_CHECK_CHALLENGE?: string;
   @IsOptional() @IsString() REDGE_PACKAGER_PATH?: string;
   /** Fast Redge preparation from existing mobile HLS: off (default) | allowlist | on. */
@@ -595,6 +597,19 @@ export function validateEnv(raw: Record<string, unknown>): EnvironmentVariables 
     const extra = raw[`HLS_KEY_ROOT_${rootId.toUpperCase()}`];
     if (rootId !== 'r1' && (typeof extra !== 'string' || extra.length < 32)) {
       throw new Error(`HLS_KEY_ROOT_ID=${rootId} requires HLS_KEY_ROOT_${rootId.toUpperCase()} (at least 32 characters).`);
+    }
+  }
+
+  // New Redge generations are packaged under the active root. A worker or API
+  // without that root's secret would package or license keys nobody can serve,
+  // so it must refuse to boot. Other roots stay readable for older generations.
+  {
+    const active = (config.REDGE_ACTIVE_KEY_ROOT_ID ?? 'r1').toLowerCase();
+    const secret = raw[`REDGE_KEY_ROOT_${active.toUpperCase()}`];
+    const valid = typeof secret === 'string' && Buffer.from(secret, 'base64url').length === 32 &&
+      Buffer.from(secret, 'base64url').toString('base64url') === secret;
+    if (active !== 'r1' && !valid) {
+      throw new Error(`REDGE_ACTIVE_KEY_ROOT_ID=${active} requires REDGE_KEY_ROOT_${active.toUpperCase()} (32 random bytes, base64url).`);
     }
   }
 

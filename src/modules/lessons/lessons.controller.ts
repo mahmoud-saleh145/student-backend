@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Optional, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Headers, Optional, Param, Patch, Post, Query } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   ApiBearerAuth,
@@ -81,7 +81,7 @@ export class LessonsController {
    * Decides only which video status is DISPLAYED (see LessonsService.detail);
    * the ticket endpoint makes the real decision from the bound device.
    */
-  private clientOf(device: DeviceContext | null): { mobileHls: boolean } {
+  private clientOf(device: DeviceContext | null, userAgent?: string) {
     const platform = device?.platform?.trim().toLowerCase();
     const native = platform === 'android' || platform === 'ios';
     const mobile = this.config?.get<VideoConfig>('video')?.mobile;
@@ -89,6 +89,7 @@ export class LessonsController {
     // Gumlet (see PlaybackService.declaresPlayableHls), so it is shown the
     // status of the Gumlet side, like the web.
     return {
+      redgeUserAgent: platform === 'web' ? userAgent : undefined,
       mobileHls:
         native &&
         mobile?.delivery === 'hls' &&
@@ -110,8 +111,9 @@ export class LessonsController {
     @Param('lessonId') lessonId: string,
     @CurrentUser() user: AuthenticatedUser,
     @DeviceInfo() device: DeviceContext | null,
+    @Headers('user-agent') userAgent?: string,
   ) {
-    return this.lessons.detail(lessonId, user.id, user.role, this.clientOf(device));
+    return this.lessons.detail(lessonId, user.id, user.role, this.clientOf(device, userAgent));
   }
 
   @Get('lessons/by-video/:videoId')
@@ -127,8 +129,9 @@ export class LessonsController {
     @CurrentUser() user: AuthenticatedUser,
     @DeviceInfo() device: DeviceContext | null,
     @Query('lessonId') lessonId?: string,
+    @Headers('user-agent') userAgent?: string,
   ) {
-    return this.lessons.byVideoId(videoId, user.id, user.role, lessonId, this.clientOf(device));
+    return this.lessons.byVideoId(videoId, user.id, user.role, lessonId, this.clientOf(device, userAgent));
   }
 
   @Post('lessons/:lessonId/complete')

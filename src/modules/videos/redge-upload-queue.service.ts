@@ -9,6 +9,20 @@ import type { Queue } from 'bullmq';
 import { PrismaService } from '../../database/prisma.service';
 import { QUEUE_NAMES } from '../../jobs/queue.constants';
 
+/** Root ids are lower-case letters and digits, as stored in `redge_dash_assets.rootId`. */
+export const REDGE_ROOT_ID = /^[a-z0-9]{1,16}$/;
+
+/**
+ * The root new generations are created under. Existing generations keep the
+ * root they were packaged with (licences and retries read `asset.rootId`), so
+ * switching this never changes or re-keys media that is already published.
+ */
+export function activeRedgeRootId(value: string | undefined): string {
+  const id = (value ?? 'r1').trim().toLowerCase();
+  if (!REDGE_ROOT_ID.test(id)) throw new Error('REDGE_ACTIVE_KEY_ROOT_ID is not a valid root id');
+  return id;
+}
+
 export type RedgeJob = { generationId: string; retryNumber?: number };
 
 export function redgeJobId(generationId: string, retryNumber: number): string {
@@ -46,7 +60,7 @@ export class RedgeUploadQueue {
     const scope = enabled || trigger !== 'upload' ? undefined :
       redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'));
     if (!enabled && scope?.videoId !== video.id) return;
-    const rootId = 'r1';
+    const rootId = activeRedgeRootId(this.config.get<string>('REDGE_ACTIVE_KEY_ROOT_ID'));
     const id = createHash('sha256').update(JSON.stringify([video.id, video.sourceKey, rootId])).digest('hex');
     try {
       if (scope && !await this.prisma.video.findFirst({

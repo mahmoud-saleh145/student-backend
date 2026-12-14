@@ -12,8 +12,9 @@ import {
 import { LibraryEligibilityService } from '../../src/modules/library/library-eligibility.service';
 import { LibraryService } from '../../src/modules/library/library.service';
 import { PlaybackService } from '../../src/modules/playback/playback.service';
+import { StorageService } from '../../src/modules/storage/storage.service';
 
-import { bootstrapTestApp, createUser, resetDatabase, shutdownTestApp } from './helpers';
+import { API, bootstrapTestApp, createUser, http, login, resetDatabase, shutdownTestApp } from './helpers';
 
 /**
  * Library academic scope against a REAL migrated Postgres (local, `_test`).
@@ -107,6 +108,55 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await shutdownTestApp();
+});
+
+it('persists an admin-only branded watermark preference independently of each PDF', async () => {
+  const admin = await prisma.user.findUniqueOrThrow({ where: { id: ADMIN.id } });
+  const student = await prisma.user.findUniqueOrThrow({ where: { id: ids.civilStudent } });
+  const adminSession = await login(app, admin.phone, 'watermark-admin', 'web');
+  const studentSession = await login(app, student.phone, 'watermark-student');
+  const material = await prisma.libraryMaterial.create({
+    data: { title: 'Watermark fixture', universityId: ids.uni, facultyId: ids.general },
+  });
+  const storage = app.get(StorageService);
+  const verifyUpload = jest.spyOn(storage, 'assertUploadWithinLimit').mockResolvedValue(1024);
+
+  try {
+    const partIds: string[] = [];
+    for (const [index, enabled] of [undefined, true].entries()) {
+      const objectKey = `${StorageService.LIBRARY_DOCUMENT_PREFIX}watermark-${index}.pdf`;
+      await http(app)
+        .post(`${API}/admin/library/materials/${material.id}/parts`)
+        .set(adminSession.headers)
+        .send({ title: `Paper ${index + 1}`, objectKey, price: 10, showBrandWatermark: enabled })
+        .expect(201);
+      const part = await prisma.libraryPart.findFirstOrThrow({ where: { materialId: material.id, objectKey } });
+      expect(part.showBrandWatermark).toBe(enabled ?? false);
+      partIds.push(part.id);
+    }
+
+    const [otherId, editableId] = partIds;
+    const partUrl = `${API}/admin/library/parts/${editableId}`;
+    await http(app).patch(partUrl).set(studentSession.headers).send({ showBrandWatermark: false }).expect(403);
+    await http(app).patch(partUrl).set(adminSession.headers).send({ showBrandWatermark: null }).expect(422);
+    expect((await prisma.libraryPart.findUniqueOrThrow({ where: { id: editableId } })).showBrandWatermark).toBe(true);
+
+    for (const enabled of [false, true]) {
+      await http(app).patch(partUrl).set(adminSession.headers).send({ showBrandWatermark: enabled }).expect(200);
+      const { body } = await http(app)
+        .get(`${API}/admin/library/materials/${material.id}`)
+        .set(adminSession.headers)
+        .expect(200);
+      expect((body.data ?? body).parts).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: editableId, showBrandWatermark: enabled }),
+        expect.objectContaining({ id: otherId, showBrandWatermark: false }),
+      ]));
+    }
+    expect(verifyUpload).toHaveBeenCalledTimes(2);
+  } finally {
+    verifyUpload.mockRestore();
+    await prisma.libraryMaterial.delete({ where: { id: material.id } });
+  }
 });
 
 const browseIds = async (userId: string) =>
