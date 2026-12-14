@@ -1,5 +1,6 @@
 import { RedisService } from './redis/redis.service';
 import { runRedgeStartupKeyCheck } from './modules/playback/redge-key-check';
+import { activeRedgeRootId } from './modules/videos/redge-upload-queue.service';
 import 'source-map-support/register';
 
 import { Logger, VersioningType } from '@nestjs/common';
@@ -188,7 +189,10 @@ async function bootstrap(): Promise<void> {
   const redgeKeyCheck = process.env.REDGE_KEY_CHECK_CHALLENGE;
   if (redgeKeyCheck) {
     void runRedgeStartupKeyCheck(
-      app.get(RedisService), redgeKeyCheck, process.env.REDGE_KEY_ROOT_R1 ?? '',
+      // Prove the root new generations are packaged under, so a cutover to a
+      // new root (REDGE_ACTIVE_KEY_ROOT_ID) can be checked like r1 was.
+      app.get(RedisService), redgeKeyCheck,
+      process.env[`REDGE_KEY_ROOT_${activeRedgeRootId(process.env.REDGE_ACTIVE_KEY_ROOT_ID).toUpperCase()}`] ?? '',
       process.env.REDGE_WIDEVINE_AUTH_CODE ?? '',
     ).then((passed) => logger.log(passed ? 'Redge key check PASS' : 'Redge key check FAIL'))
       .catch(() => logger.log('Redge key check FAIL'));
