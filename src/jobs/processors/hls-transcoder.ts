@@ -2,7 +2,7 @@ import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 
@@ -1358,7 +1358,8 @@ export class HlsTranscoder implements OnModuleDestroy {
     const verifyKey = join(outDir, 'verify.key');
     let input = text;
     if (keyPath) {
-      await copyFile(keyPath, verifyKey);
+      // copyFile fails on the laptop's exFAT scratch (D:); write the bytes instead.
+      await writeFile(verifyKey, await readFile(keyPath), { mode: 0o600, flag: 'wx' });
       input = HlsTranscoder.pointKeysAt(text, 'verify.key');
     }
     await writeFile(verifyPlaylist, input);

@@ -167,6 +167,7 @@ export function classifyGumletFailure(input: {
   // An allowance that is spent, or a plan that is not what the platform expects.
   if (
     hay.includes('quota') ||
+    hay.includes('drm video limit reached') ||
     hay.includes('storage minutes') ||
     hay.includes('exceeds the') ||
     hay.includes('upgrade your account') ||
