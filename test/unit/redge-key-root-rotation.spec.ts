@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { createHash, randomBytes } from 'node:crypto';
 
 import { validateEnv as validate } from '../../src/config/env.validation';
-import { activeRedgeRootId, RedgeUploadQueue } from '../../src/modules/videos/redge-upload-queue.service';
+import { activeRedgeRootId, redgeJobId, RedgeUploadQueue } from '../../src/modules/videos/redge-upload-queue.service';
 import { deriveRedgeTrackKey } from '../../src/modules/playback/redge-keys';
 
 // Test-only roots, never production values.
@@ -80,5 +80,40 @@ describe('Redge key root rotation', () => {
     it('accepts r2 when its secret is present, keeping r1 available for existing media', () => {
       expect(run({ REDGE_ACTIVE_KEY_ROOT_ID: 'r2', REDGE_KEY_ROOT_R1: ROOT_R1, REDGE_KEY_ROOT_R2: ROOT_R2 })).not.toThrow();
     });
+  });
+});
+
+describe('Redge worker with an unavailable key root', () => {
+  const generationId = 'a'.repeat(64);
+  function processorFor(env: Record<string, string | undefined>) {
+    const asset = {
+      id: generationId, videoId: 'video', rootId: 'r2', status: 'QUEUED', retryNumber: 0, sourceKey: 'src',
+      video: { sourceKey: 'src', sourceSizeBytes: 1n, durationSeconds: 60, deletedAt: null, status: 'PROCESSING' },
+    };
+    const prisma = {
+      redgeDashAsset: { findUnique: jest.fn().mockResolvedValue(asset), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      video: { updateMany: jest.fn(), findFirst: jest.fn() },
+    };
+    const config = {
+      get: (k: string) => ({ REDGE_MANUAL_PROCESS: 'true', ...env })[k],
+      getOrThrow: () => ({ workDir: '/nonexistent', ffmpegPath: 'ffmpeg', ffprobePath: 'ffprobe', keyRoots: {} }),
+    };
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { RedgeVideoProcessor } = require('../../src/jobs/processors/redge-video.processor');
+    const processor = new RedgeVideoProcessor(prisma, {}, config, {});
+    const job = { id: redgeJobId(generationId, 0), data: { generationId, retryNumber: 0 }, attemptsMade: 0, opts: { attempts: 4 } };
+    return { processor, prisma, job };
+  }
+
+  it('refuses the job without claiming, failing or touching the generation', async () => {
+    const { processor, prisma, job } = processorFor({ REDGE_KEY_ROOT_R1: ROOT_R1 });
+    await expect(processor.process(job)).rejects.toThrow('Redge key root "r2" is not configured on this worker');
+    expect(prisma.redgeDashAsset.updateMany).not.toHaveBeenCalled();
+    expect(prisma.video.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('never falls back to another root, even when r1 is configured', async () => {
+    const { processor, job } = processorFor({ REDGE_KEY_ROOT_R1: ROOT_R1, REDGE_KEY_ROOT_R2: '' });
+    await expect(processor.process(job)).rejects.toThrow(/not configured/);
   });
 });
