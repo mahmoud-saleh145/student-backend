@@ -3,7 +3,7 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { VideoStatus } from '@prisma/client';
 import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
-import { mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import type { VideoConfig } from '../../config/configuration';
@@ -35,6 +35,94 @@ export class RedgeVideoProcessor extends WorkerHost {
     private readonly scratch: ScratchGuard,
   ) { super(); }
 
+  onApplicationBootstrap(): void {
+    void this.cleanPublishedCheckpoints().catch(() => {
+      this.logger.warn('Could not scan Redge scratch for published checkpoints');
+    });
+  }
+
+  async cleanPublishedCheckpoints(): Promise<void> {
+    const base = this.scratchRoot();
+    const entries = await readdir(base, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^[a-f0-9]{64}-ready$/.test(entry.name)) continue;
+      const id = entry.name.slice(0, -'-ready'.length);
+      try {
+        const asset = await this.prisma.redgeDashAsset.findUnique({
+          where: { id },
+          select: { id: true, status: true, publishedAt: true, videoId: true, objectPrefix: true, heights: true },
+        });
+        if (asset?.status === 'READY' && asset.publishedAt) await this.cleanPublishedCheckpoint(asset);
+      } catch {
+        this.logger.warn('Could not verify Redge scratch cleanup for generation ' + id);
+      }
+    }
+  }
+
+  private scratchRoot(): string {
+    return resolve(this.config.getOrThrow<VideoConfig>('video').workDir, 'redge');
+  }
+
+  private async cleanPublishedCheckpoint(asset: {
+    id: string; videoId: string; objectPrefix: string; heights: number[];
+  }): Promise<void> {
+    const directory = join(this.scratchRoot(), asset.id + '-ready');
+    const local = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!local || asset.objectPrefix !== 'dash/' + asset.videoId + '/' + asset.id ||
+        !asset.heights.includes(480) || new Set(asset.heights).size !== asset.heights.length ||
+        asset.heights.some((height) => height !== 480 && height !== 720)) return;
+    const tracks = ['audio.mp4', ...asset.heights.map((height) => 'video-' + height + '.mp4')];
+    const names = ['manifest.mpd', ...tracks];
+    if (local.some((entry) => !entry.isFile() || (!names.includes(entry.name) && entry.name !== 'tracks.json'))) return;
+
+    const sizes = new Map(await Promise.all(names.map(async (name) => [
+      name, await this.storage.objectSizeStrict('media', asset.objectPrefix + '/' + name),
+    ] as const)));
+    if (names.some((name) => !sizes.get(name)) || sizes.get('manifest.mpd')! > 256 * 1024) return;
+    const manifest = await this.storage.getObjectBuffer('media', asset.objectPrefix + '/manifest.mpd');
+    const xml = manifest.toString('utf8');
+    const referenced = Array.from(xml.matchAll(/<BaseURL>([^<]+)<\/BaseURL>/g), ([, name]) => name);
+    if (manifest.length !== sizes.get('manifest.mpd') || !/<MPD\b[^>]*\btype="static"/.test(xml) ||
+        referenced.length !== tracks.length || tracks.some((track) => !referenced.includes(track))) return;
+    for (const entry of local) {
+      if (entry.name === 'tracks.json') continue;
+      const name = entry.name;
+      const file = await open(join(directory, name), 'r');
+      try {
+        const size = sizes.get(name)!;
+        if ((await file.stat()).size !== size) return;
+        const localBytes = Buffer.alloc(Math.min(size, 8 * 1024 * 1024));
+        for (let offset = 0; offset < size; offset += localBytes.length) {
+          const length = Math.min(localBytes.length, size - offset);
+          const { bytesRead } = await file.read(localBytes, 0, length, offset);
+          const remote = name === 'manifest.mpd' ? manifest : (await this.storage.getObjectRange(
+            'media', asset.objectPrefix + '/' + name, 'bytes=' + offset + '-' + (offset + length - 1),
+          )).body;
+          if (bytesRead !== length || !remote.equals(localBytes.subarray(0, length))) return;
+        }
+      } finally {
+        await file.close();
+      }
+    }
+
+    await this.removeScratch(directory, asset.id);
+  }
+
+  private async removeScratch(directory: string, generationId: string): Promise<void> {
+    try {
+      await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    } catch (error) {
+      this.logger.warn('Could not remove Redge scratch for generation ' + generationId +
+        ' (' + ((error as NodeJS.ErrnoException).code ?? 'unknown error') + ')');
+    }
+  }
+
   async process(job: Job<RedgeJob>, token?: string) {
     const { generationId, retryNumber = 0 } = job.data;
     const enabled = this.config.get('REDGE_AUTO_PROCESS') === 'true' || this.config.get('REDGE_MANUAL_PROCESS') === 'true';
@@ -60,6 +148,11 @@ export class RedgeVideoProcessor extends WorkerHost {
     });
     if (asset.status === 'READY') {
       await publishVideoReadiness();
+      if (asset.publishedAt) {
+        await this.cleanPublishedCheckpoint(asset).catch(() => {
+          this.logger.warn('Could not verify Redge scratch cleanup for generation ' + generationId);
+        });
+      }
       return;
     }
     const fail = async () => {
@@ -92,7 +185,7 @@ export class RedgeVideoProcessor extends WorkerHost {
     });
     if (claimed.count !== 1) return;
 
-    const base = resolve(cfg.workDir, 'redge');
+    const base = this.scratchRoot();
     const checkpoint = join(base, asset.id + '-ready');
     let stage = 'preflight';
     let attempt: string | undefined;
@@ -196,8 +289,8 @@ export class RedgeVideoProcessor extends WorkerHost {
       stage = 'publication';
       await publishRedgeGeneration({ videoId: asset.videoId, generationId, sourceKey, directory: checkpoint, heights },
         this.storage, this.prisma.redgeDashAsset);
+      await this.removeScratch(checkpoint, generationId);
       await publishVideoReadiness();
-      await rm(checkpoint, { recursive: true, force: true }).catch(() => undefined);
     } catch (error) {
       if (error instanceof UnrecoverableError) throw error;
       if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) await fail();
@@ -213,7 +306,7 @@ export class RedgeVideoProcessor extends WorkerHost {
     } finally {
       stopWatch?.();
       await release?.().catch(() => undefined);
-      if (attempt) await rm(attempt, { recursive: true, force: true }).catch(() => undefined);
+      if (attempt) await this.removeScratch(attempt, generationId);
     }
   }
 

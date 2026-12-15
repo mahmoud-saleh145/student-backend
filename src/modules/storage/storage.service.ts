@@ -508,18 +508,27 @@ export class StorageService {
 
     const info = await stat(params.filePath);
 
-    await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.bucketName(params.bucket),
-        Key: params.objectKey,
-        Body: createReadStream(params.filePath),
-        ContentLength: info.size,
-        ContentType: params.contentType,
-        CacheControl: params.cacheControl ?? 'private, max-age=31536000, immutable',
-        Metadata: { originalName: basename(params.filePath) },
-        ...(params.ifNoneMatch ? { IfNoneMatch: '*' } : {}),
-      }),
-    );
+    const body = createReadStream(params.filePath);
+    const closed = new Promise<void>((resolve) => body.once('close', resolve));
+    // The HTTP request can fail before it starts consuming the stream.
+    body.on('error', () => undefined);
+    try {
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucketName(params.bucket),
+          Key: params.objectKey,
+          Body: body,
+          ContentLength: info.size,
+          ContentType: params.contentType,
+          CacheControl: params.cacheControl ?? 'private, max-age=31536000, immutable',
+          Metadata: { originalName: basename(params.filePath) },
+          ...(params.ifNoneMatch ? { IfNoneMatch: '*' } : {}),
+        }),
+      );
+    } finally {
+      body.destroy();
+      await closed;
+    }
 
     return { sizeBytes: info.size };
   }

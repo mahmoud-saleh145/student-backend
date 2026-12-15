@@ -1,4 +1,5 @@
-import { statSync } from 'node:fs';
+import { statSync, type ReadStream } from 'node:fs';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -314,5 +315,29 @@ describe('HLS output uploads are retried', () => {
       ),
     ).rejects.toThrow('AccessDenied');
     expect(calls).toBe(4);
+  });
+});
+
+describe('StorageService.putFile', () => {
+  it('waits for the input file to close if an upload fails before reading it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'edu-put-file-'));
+    try {
+      const filePath = join(dir, 'video.mp4');
+      await writeFile(filePath, OBJECT);
+      const { service, client } = storageWith({ deliver: [] });
+      let input: ReadStream | undefined;
+      const failure = new Error('HTTP 412');
+      (client.send as jest.Mock).mockImplementation(async (command: { input: { Body: ReadStream } }) => {
+        input = command.input.Body;
+        await once(input, 'open');
+        throw failure;
+      });
+      await expect(service.putFile({
+        bucket: 'media', objectKey: 'dash/video.mp4', filePath, contentType: 'video/mp4', ifNoneMatch: true,
+      })).rejects.toBe(failure);
+      expect(input?.closed).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

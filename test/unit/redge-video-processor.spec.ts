@@ -1,5 +1,5 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { DelayedError } from 'bullmq';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -122,6 +122,91 @@ describe('RedgeVideoProcessor scheduling of work and scratch', () => {
     await processor.process(job, 'token');
     expect(prepareRedgeTracks).toHaveBeenCalledTimes(1);
     expect(moveToDelayed).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a resumable checkpoint while an automatic remux job waits for Mobile HLS', async () => {
+    env.REDGE_REMUX_MODE = 'on';
+    const directory = await writeCheckpoint();
+    const { processor, prisma, job, scratch, storage } = setup();
+    prisma.video.findFirst.mockImplementation(async () => ({ ...video(), mobileStatus: 'PROCESSING' }));
+    const moveToDelayed = jest.fn().mockResolvedValue(undefined);
+    Object.assign(job as object, { timestamp: Date.now(), moveToDelayed });
+
+    await processor.cleanPublishedCheckpoints();
+    await expect(processor.process(job, 'token')).rejects.toBeInstanceOf(DelayedError);
+
+    expect(moveToDelayed).toHaveBeenCalledTimes(1);
+    expect(prisma.redgeDashAsset.updateMany).not.toHaveBeenCalled();
+    expect(scratch.reserve).not.toHaveBeenCalled();
+    expect(storage.objectSizeStrict).not.toHaveBeenCalled();
+    await expect(stat(join(directory, 'manifest.mpd'))).resolves.toBeDefined();
+  });
+
+  it.each(['READY', 'FAILED', 'PROCESSING'] as const)(
+    'only removes a verified published checkpoint at startup (%s)',
+    async (status) => {
+      const dir = await writeCheckpoint();
+      const { processor, prisma, storage } = setup();
+      const prefix = 'dash/' + videoId + '/' + generationId;
+      prisma.redgeDashAsset.findUnique.mockResolvedValue({
+        id: generationId, videoId, objectPrefix: prefix, status,
+        publishedAt: new Date(), heights: [480, 720],
+      } as never);
+      const manifest = Buffer.from('<MPD type="static"><BaseURL>audio.mp4</BaseURL>' +
+        '<BaseURL>video-480.mp4</BaseURL><BaseURL>video-720.mp4</BaseURL></MPD>');
+      Object.assign(storage, {
+        getObjectBuffer: jest.fn(async () => manifest),
+        getObjectRange: jest.fn(async () => ({ body: Buffer.from('ftyp tenc moof mdat') })),
+      });
+      await writeFile(join(dir, 'manifest.mpd'), manifest);
+      storage.objectSizeStrict.mockImplementation(async (_bucket?: string, key?: string) =>
+        key?.endsWith('manifest.mpd') ? manifest.length : Buffer.byteLength('ftyp tenc moof mdat'));
+
+      await processor.cleanPublishedCheckpoints();
+
+      if (status === 'READY') await expect(stat(dir)).rejects.toMatchObject({ code: 'ENOENT' });
+      else {
+        await expect(stat(dir)).resolves.toBeDefined();
+        expect(storage.objectSizeStrict).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('preserves a READY checkpoint if a required remote track is missing', async () => {
+    const dir = await writeCheckpoint();
+    const { processor, prisma, storage } = setup();
+    prisma.redgeDashAsset.findUnique.mockResolvedValue({
+      id: generationId, videoId, status: 'READY', publishedAt: new Date(), heights: [480, 720],
+      objectPrefix: 'dash/' + videoId + '/' + generationId,
+    } as never);
+    storage.objectSizeStrict.mockImplementation(async (_bucket?: string, key?: string) =>
+      key?.endsWith('video-720.mp4') ? 0 : 100);
+
+    await processor.cleanPublishedCheckpoints();
+
+    await expect(stat(dir)).resolves.toBeDefined();
+  });
+
+  it('preserves same-sized local media when it differs from the published bytes', async () => {
+    const dir = await writeCheckpoint();
+    const { processor, prisma, storage } = setup();
+    prisma.redgeDashAsset.findUnique.mockResolvedValue({
+      id: generationId, videoId, status: 'READY', publishedAt: new Date(), heights: [480, 720],
+      objectPrefix: 'dash/' + videoId + '/' + generationId,
+    } as never);
+    const manifest = Buffer.from('<MPD type="static"><BaseURL>audio.mp4</BaseURL>' +
+      '<BaseURL>video-480.mp4</BaseURL><BaseURL>video-720.mp4</BaseURL></MPD>');
+    await writeFile(join(dir, 'manifest.mpd'), manifest);
+    Object.assign(storage, {
+      getObjectBuffer: jest.fn(async () => manifest),
+      getObjectRange: jest.fn(async () => ({ body: Buffer.alloc('ftyp tenc moof mdat'.length) })),
+    });
+    storage.objectSizeStrict.mockImplementation(async (_bucket?: string, key?: string) =>
+      key?.endsWith('manifest.mpd') ? manifest.length : 'ftyp tenc moof mdat'.length);
+
+    await processor.cleanPublishedCheckpoints();
+
+    await expect(stat(dir)).resolves.toBeDefined();
   });
 
   it('publishes an existing checkpoint with a readback-sized reservation, on a disk the old 7.13 GiB check refused', async () => {
