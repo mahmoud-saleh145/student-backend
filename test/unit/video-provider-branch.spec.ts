@@ -3,6 +3,9 @@ import { VIDEO_JOBS, type TranscodeJobData } from 'src/jobs/queue.constants';
 import { VideoProcessor } from 'src/jobs/processors/video.processor';
 import { GumletIngestService } from 'src/modules/videos/gumlet-ingest.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 // fs is stubbed wholesale: the ffmpeg pipeline is not what these tests are
 // about, and letting it run would touch the disk.
 jest.mock('node:fs/promises', () => ({
@@ -38,6 +41,7 @@ function build(opts: {
   const claimed = opts.claimed ?? true;
 
   const videos = {
+    divertFromLegacyWebJob: jest.fn(async () => false),
     markProcessing: jest.fn(async () => claimed),
     markReady: jest.fn(async () => undefined),
     markFailed: jest.fn(async () => undefined),

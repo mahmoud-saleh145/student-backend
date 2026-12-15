@@ -1,6 +1,9 @@
 import { creationClaimTracker } from './helpers/creation-claim-tracker';
 import { GumletIngestService } from '../../src/modules/videos/gumlet-ingest.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * Recovery safety for a TERMINALLY FAILED Gumlet asset.
  *

@@ -58,6 +58,9 @@ import {
   type World,
 } from './support/pipeline-fakes';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 const V = 'v_1';
 const HOUR = 3_600_000;
 

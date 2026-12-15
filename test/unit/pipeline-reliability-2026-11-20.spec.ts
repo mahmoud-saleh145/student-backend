@@ -32,6 +32,9 @@ import {
 } from '../../src/modules/videos/gumlet-ingest.service';
 import { VideosService } from '../../src/modules/videos/videos.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * Regression suite for the 2026-11-20 incident.
  *
@@ -661,7 +664,7 @@ function bullJob<T>(name: string, data: T, over: Record<string, unknown> = {}) {
 }
 
 function webProcessor(processFromJob: jest.Mock) {
-  const videos = { markProcessing: jest.fn(async () => true), markFailed: jest.fn(async () => true), markReady: jest.fn() };
+  const videos = { divertFromLegacyWebJob: jest.fn(async () => false), markProcessing: jest.fn(async () => true), markFailed: jest.fn(async () => true), markReady: jest.fn() };
   const processor = new VideoProcessor(
     { run: jest.fn() } as never,
     videos as never,

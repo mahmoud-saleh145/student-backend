@@ -2,6 +2,9 @@ import { ErrorCode } from 'src/common/errors/error-codes';
 import { classifyGumletFailure, sanitizeProviderText } from 'src/modules/videos/gumlet-failure';
 import { GumletIngestService } from 'src/modules/videos/gumlet-ingest.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * Telling a provider failure apart from itself.
  * ---------------------------------------------------------------------------

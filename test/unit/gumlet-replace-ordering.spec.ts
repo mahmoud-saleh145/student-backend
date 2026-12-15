@@ -3,6 +3,9 @@ import { NotFoundException } from '@nestjs/common';
 
 import { GumletIngestService } from '../../src/modules/videos/gumlet-ingest.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * Regression tests for the incident that motivated this file.
  *
