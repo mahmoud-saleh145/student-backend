@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { DelayedError } from 'bullmq';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -106,6 +107,22 @@ describe('RedgeVideoProcessor scheduling of work and scratch', () => {
     await writeFile(join(dir, 'tracks.json'), '[480,720]');
     return dir;
   }
+
+  it('waits for the mobile version of a new upload, then gives up the wait after six hours', async () => {
+    env.REDGE_REMUX_MODE = 'on';
+    const { processor, job, prisma } = setup();
+    prisma.video.findFirst.mockImplementation(async () => ({ ...video(), mobileStatus: 'PROCESSING' }));
+    const moveToDelayed = jest.fn().mockResolvedValue(undefined);
+    const fresh = Object.assign(job as object, { timestamp: Date.now(), moveToDelayed }) as never;
+    await expect(processor.process(fresh, 'token')).rejects.toBeInstanceOf(DelayedError);
+    expect(moveToDelayed).toHaveBeenCalledWith(expect.any(Number), 'token');
+    expect(prisma.redgeDashAsset.updateMany).not.toHaveBeenCalled();
+
+    Object.assign(job as object, { timestamp: Date.now() - 7 * 3600_000 });
+    await processor.process(job, 'token');
+    expect(prepareRedgeTracks).toHaveBeenCalledTimes(1);
+    expect(moveToDelayed).toHaveBeenCalledTimes(1);
+  });
 
   it('publishes an existing checkpoint with a readback-sized reservation, on a disk the old 7.13 GiB check refused', async () => {
     free = 30 * GiB + 1 * GiB;

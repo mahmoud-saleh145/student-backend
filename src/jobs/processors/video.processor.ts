@@ -159,6 +159,10 @@ export class VideoProcessor extends WorkerHost {
     this.logger.log(`transcoding video ${videoId} (job ${job.id})`);
 
     try {
+      if (await this.videos.divertFromLegacyWebJob(videoId, sourceKey)) {
+        this.logger.warn(`job ${job.id}: video ${videoId} is not processed here (Redge is its web provider)`);
+        return { videoId, skipped: true };
+      }
       const claimed = await this.videos.markProcessing(videoId, sourceKey);
       if (!claimed) {
         this.logger.warn(`skipping stale transcode job ${job.id} for video ${videoId}`);

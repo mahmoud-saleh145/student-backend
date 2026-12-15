@@ -16,6 +16,9 @@ import { mobileJobIdFor } from '../../src/modules/videos/pipeline-state';
 
 import { ADMIN, STAFF, uploadedWorld, type World } from './support/pipeline-fakes';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 const V = 'v_1';
 const MASTER = { id: 'master_1', role: 'MASTER' } as never;
 const ROLES = { TEACHER: STAFF, ADMIN, MASTER } as const;

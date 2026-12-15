@@ -16,6 +16,9 @@ import {
   videoRow,
 } from './support/pipeline-fakes';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * THE TWO PROCESSING PIPELINES ARE INDEPENDENT
  * ============================================

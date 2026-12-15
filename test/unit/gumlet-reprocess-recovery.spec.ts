@@ -2,6 +2,9 @@ import { AppException } from 'src/common/errors/app.exception';
 import { ErrorCode } from 'src/common/errors/error-codes';
 import { VideosService } from 'src/modules/videos/videos.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * Reprocessing a video that failed at the provider.
  * ---------------------------------------------------------------------------

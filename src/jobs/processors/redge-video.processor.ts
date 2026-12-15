@@ -2,7 +2,7 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { VideoStatus } from '@prisma/client';
-import { UnrecoverableError, type Job } from 'bullmq';
+import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
 import { mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
@@ -11,7 +11,7 @@ import { PrismaService } from '../../database/prisma.service';
 import { deriveRedgeTrackKey } from '../../modules/playback/redge-keys';
 import { StorageService } from '../../modules/storage/storage.service';
 import { redgePrivateUploadFilter, redgePrivateUploadScope } from '../../modules/videos/redge-private-upload';
-import { redgeJobId, type RedgeJob } from '../../modules/videos/redge-upload-queue.service';
+import { redgeJobId, settleFailedRedgeUpload, type RedgeJob } from '../../modules/videos/redge-upload-queue.service';
 import { QUEUE_NAMES } from '../queue.constants';
 import { packageRedgeDash } from './redge-packaging';
 import { publishRedgeGeneration } from './redge-publication';
@@ -20,6 +20,9 @@ import { planRedgeRemux, prepareRedgeTracksFromHls, redgeRemuxAllowed, RedgeRemu
 import { redgeEncodeStageBudget, redgePackageStageBudget, redgeRemuxStageBudget, redgeResumeBudget } from './redge-scratch';
 import { prepareRedgeTracks } from './redge-source';
 import { ScratchGuard } from './scratch-guard';
+
+const MOBILE_WAIT_RECHECK_MS = 2 * 60_000;
+const MOBILE_WAIT_MAX_MS = 6 * 3600_000;
 
 @Processor(QUEUE_NAMES.redgeVideo, { concurrency: 1, lockDuration: 120_000, maxStalledCount: 2 })
 export class RedgeVideoProcessor extends WorkerHost {
@@ -32,7 +35,7 @@ export class RedgeVideoProcessor extends WorkerHost {
     private readonly scratch: ScratchGuard,
   ) { super(); }
 
-  async process(job: Job<RedgeJob>) {
+  async process(job: Job<RedgeJob>, token?: string) {
     const { generationId, retryNumber = 0 } = job.data;
     const enabled = this.config.get('REDGE_AUTO_PROCESS') === 'true' || this.config.get('REDGE_MANUAL_PROCESS') === 'true';
     const scope = enabled ? undefined : redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'));
@@ -59,9 +62,12 @@ export class RedgeVideoProcessor extends WorkerHost {
       await publishVideoReadiness();
       return;
     }
-    const fail = () => this.prisma.redgeDashAsset.updateMany({
-      where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'FAILED' },
-    });
+    const fail = async () => {
+      await this.prisma.redgeDashAsset.updateMany({
+        where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'FAILED' },
+      });
+      await settleFailedRedgeUpload(this.prisma, asset.id);
+    };
     const sourceKey = asset.sourceKey;
     if (!sourceKey || asset.video.sourceKey !== sourceKey || asset.video.deletedAt || asset.video.status === VideoStatus.ARCHIVED) {
       await fail();
@@ -75,6 +81,12 @@ export class RedgeVideoProcessor extends WorkerHost {
     // root must not claim it: retrying later on a correctly configured worker
     // is safe, while failing it would strand an otherwise valid generation.
     if (!root) throw new Error(`Redge key root "${asset.rootId}" is not configured on this worker`);
+    if (await this.shouldWaitForMobile(job, asset.videoId, sourceKey)) {
+      this.logger.log({ event: 'redge_waiting_for_mobile', generationId, videoId: asset.videoId });
+      // Not an attempt: BullMQ puts the same job back, due later.
+      await job.moveToDelayed(Date.now() + MOBILE_WAIT_RECHECK_MS, token);
+      throw new DelayedError();
+    }
     const claimed = await this.prisma.redgeDashAsset.updateMany({
       where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'PROCESSING' },
     });
@@ -203,6 +215,21 @@ export class RedgeVideoProcessor extends WorkerHost {
       await release?.().catch(() => undefined);
       if (attempt) await rm(attempt, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  /**
+   * A new upload reaches this queue before its mobile HLS exists. Starting then
+   * would always take the full encode, so wait for the fast path while the
+   * mobile pipeline is still working on this very file. Bounded: a paused or
+   * stuck mobile queue ends in the normal encode.
+   */
+  private async shouldWaitForMobile(job: Job<RedgeJob>, videoId: string, sourceKey: string): Promise<boolean> {
+    if (!redgeRemuxAllowed(this.config, videoId) || !(Date.now() - job.timestamp < MOBILE_WAIT_MAX_MS)) return false;
+    const video = await this.prisma.video.findFirst({
+      where: { id: videoId, sourceKey, deletedAt: null, mobileStatus: { in: ['QUEUED', 'PROCESSING'] } },
+      select: { id: true },
+    });
+    return video !== null;
   }
 
   /** The mobile HLS state a remux reads; `mark` changes whenever the mobile pipeline rewrites or re-keys it. */
