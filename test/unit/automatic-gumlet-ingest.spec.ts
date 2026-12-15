@@ -2,6 +2,9 @@ import { GumletIngestService } from 'src/modules/videos/gumlet-ingest.service';
 import { VideosService } from 'src/modules/videos/videos.service';
 import { fetchManifestViaGlobalFetch } from './helpers/drm-doubles';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * Automatic Gumlet ingestion.
  *

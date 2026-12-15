@@ -18,6 +18,9 @@
 import { VideosService } from '../../src/modules/videos/videos.service';
 import { createInMemoryPrisma, type Seed } from './helpers/in-memory-prisma';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 type Row = Record<string, unknown>;
 
 const ADMIN = { id: 'adm_1', role: 'ADMIN' } as never;

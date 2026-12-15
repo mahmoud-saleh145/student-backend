@@ -20,6 +20,7 @@ export const RECOVERY_SWEEP_LOCK_SECONDS = 15 * 60;
 import { AppException } from '../../common/errors/app.exception';
 import { ErrorCode } from '../../common/errors/error-codes';
 import type { VideoConfig } from '../../config/configuration';
+import { assertGumletProcessingEnabled, GUMLET_PROCESSING_OFF, gumletProcessingEnabled } from '../../config/gumlet-processing';
 import { PrismaService, notDeleted } from '../../database/prisma.service';
 import {
   DEFAULT_JOB_OPTIONS,
@@ -323,7 +324,7 @@ export class VideosService {
    * Videos nobody touches keep whatever they already have, so the legacy
    * library is never migrated as a side effect of uploading elsewhere.
    */
-  private resolveNewVideoProvider(): string | null {
+  private resolveNewVideoProvider(): 'gumlet' | 'redge' | null {
     const drm = this.cfg.drm;
     const gumletConfigured = Boolean(
       drm.gumlet.apiKey && drm.gumlet.workspaceId && drm.gumlet.orgId && drm.gumlet.signSecret,
@@ -332,6 +333,12 @@ export class VideosService {
     if (!drm.enabled || drm.provider !== 'gumlet') {
       // The platform is explicitly not using Gumlet DRM. Legacy delivery stands.
       return null;
+    }
+    if (!gumletProcessingEnabled()) {
+      if (this.redgeUploads?.acceptsUploads()) return 'redge';
+      throw new AppException(ErrorCode.UPLOAD_FAILED, {
+        message: 'Redge processing is not enabled, so a new video cannot be prepared for the web.',
+      });
     }
     if (!gumletConfigured) {
       // On a DRM-only platform this is not a soft failure. Playback now refuses
@@ -515,7 +522,7 @@ export class VideosService {
               // only the stale asset identity cleared above. When the platform
               // does not require Gumlet, `requestedProvider` is null and the row
               // keeps whatever it had - the existing policy is preserved.
-              ...(requestedProvider !== null && lesson.video.drmProvider !== 'gumlet'
+              ...(requestedProvider === 'redge' || (requestedProvider !== null && lesson.video.drmProvider !== 'gumlet')
                 ? { drmProvider: requestedProvider }
                 : {}),
             },
@@ -714,6 +721,11 @@ export class VideosService {
       },
     });
 
+    // Started before Gumlet processing was switched off: finish it on Redge.
+    if (video.status === VideoStatus.UPLOADING && (await this.moveAcceptedUploadToRedge(video))) {
+      video.drmProvider = 'redge';
+    }
+
     if (video.drmProvider === 'redge' && video.status !== VideoStatus.ARCHIVED) {
       // The provider is persisted at init, so completion retries stay on the
       // same pipeline even if the opt-in is subsequently switched off.
@@ -779,8 +791,12 @@ export class VideosService {
 
     // A video that is already READY has been through this endpoint. Queueing
     // it again would transcode a finished lecture for nothing.
-    if (video.status === VideoStatus.READY || video.status === VideoStatus.ARCHIVED) {
-      const mobile = await this.settleMobileIntentOnComplete(video, { accepting: false }, actor.id);
+    // Nor is a failed Gumlet video resubmitted by this once that is switched
+    // off: its web retry is the explicit Redge action. Mobile still settles.
+    const failedOnGumlet =
+      video.drmProvider === 'gumlet' && video.status === VideoStatus.FAILED && !gumletProcessingEnabled();
+    if (video.status === VideoStatus.READY || video.status === VideoStatus.ARCHIVED || failedOnGumlet) {
+      const mobile = await this.settleMobileIntentOnComplete(video, { accepting: failedOnGumlet }, actor.id);
       const redgeStatus = await this.redgeUploads?.record(video, false);
       return {
         videoId,
@@ -789,7 +805,7 @@ export class VideosService {
         sourceSizeBytes: size,
         alreadyQueued: true,
         upload: { state: 'VERIFIED' as const, sizeBytes: size },
-        gumlet: { queued: true },
+        gumlet: { queued: !failedOnGumlet },
         mobile,
         ...(redgeStatus ? { redge: { status: redgeStatus } } : {}),
         ...(await this.workerStatus(video.drmProvider)),
@@ -873,6 +889,45 @@ export class VideosService {
   }
 
   /**
+   * Hands an accepted upload that Gumlet has never received to Redge. Rows with
+   * a Gumlet asset, and anything already settled, are never touched.
+   */
+  private async moveAcceptedUploadToRedge(video: { id: string; sourceKey: string | null }): Promise<boolean> {
+    if (gumletProcessingEnabled() || !video.sourceKey || !this.redgeUploads?.acceptsUploads()) return false;
+    const moved = await this.prisma.video.updateMany({
+      where: {
+        id: video.id, ...notDeleted, sourceKey: video.sourceKey, drmProvider: 'gumlet', gumletAssetId: null,
+        status: { in: [VideoStatus.UPLOADING, VideoStatus.QUEUED] },
+      },
+      data: { drmProvider: 'redge', processingJobId: null },
+    });
+    return moved.count > 0;
+  }
+
+  /**
+   * Called by the worker before it claims a job of the original web queue.
+   * True means the job must do nothing: the video belongs to Redge, or the job
+   * would send a video to Gumlet while that is switched off. A live Gumlet
+   * asset is still followed, which only reads its status.
+   */
+  async divertFromLegacyWebJob(videoId: string, sourceKey: string): Promise<boolean> {
+    const video = await this.prisma.video.findFirst({
+      where: { id: videoId, sourceKey, ...notDeleted },
+      select: { drmProvider: true, gumletAssetId: true, gumletStatus: true, status: true },
+    });
+    if (video?.drmProvider === 'redge') return true;
+    if (video?.drmProvider !== 'gumlet' || gumletProcessingEnabled()) return false;
+    if (video.gumletAssetId && !isTerminalGumletFailure(video.gumletStatus)) return false;
+
+    if (await this.moveAcceptedUploadToRedge({ id: videoId, sourceKey })) {
+      await this.redgeUploads?.record({ id: videoId, sourceKey }, true);
+    } else if (video.status === VideoStatus.QUEUED) {
+      await this.markFailed(videoId, GUMLET_PROCESSING_OFF);
+    }
+    return true;
+  }
+
+  /**
    * The mobile half of finishing an upload.
    *
    * `accepting` is true only on the call that actually accepts the upload (the
@@ -941,6 +996,11 @@ export class VideosService {
       select: { drmProvider: true },
     });
     if (current?.drmProvider === 'redge') return { jobId: null, queued: false, delivered: true };
+    if (current?.drmProvider === 'gumlet' && !gumletProcessingEnabled()) {
+      if (!(await this.moveAcceptedUploadToRedge(video))) assertGumletProcessingEnabled();
+      await this.redgeUploads?.record(video, true);
+      return { jobId: null, queued: false, delivered: true };
+    }
     const jobId = uploadTranscodeJobIdFor(video.id, video.sourceKey);
 
     if (options.onlyIfUndelivered) {
@@ -1257,6 +1317,10 @@ export class VideosService {
     let synced = 0;
 
     for (const video of stranded) {
+      // Redge has its own queue and reconciler. Re-queued here, the file would
+      // be encoded by the legacy local pipeline.
+      if (video.drmProvider === 'redge') continue;
+
       // ---- Gumlet rows: the provider is the authority -----------------------
       // Treating these like ffmpeg rows is what made the sweep DANGEROUS rather
       // than merely useless: a Gumlet row always has a missing local job, so
@@ -1327,6 +1391,14 @@ export class VideosService {
           `Processing was interrupted (job ${state}); retry to process the stored file again`,
         );
         if (recorded) failed += 1;
+        continue;
+      }
+
+      if (video.drmProvider === 'gumlet' && !gumletProcessingEnabled()) {
+        if (await this.moveAcceptedUploadToRedge(video)) {
+          await this.redgeUploads?.record(video, true);
+          requeued += 1;
+        }
         continue;
       }
 
@@ -3060,6 +3132,13 @@ export class VideosService {
     }
     // Narrowed once, so the branch below does not have to re-prove it.
     const sourceKey = video.sourceKey;
+
+    // Redge has its own retry, and Gumlet takes no new work.
+    if (video.drmProvider === 'redge' || (video.drmProvider === 'gumlet' && !gumletProcessingEnabled())) {
+      throw new AppException(ErrorCode.INVALID_STATE, {
+        message: video.drmProvider === 'redge' ? 'Use "Process with Redge" for this video.' : GUMLET_PROCESSING_OFF,
+      });
+    }
 
     // The source object has to still be there. A recorded key only says it was
     // written once; a missing object would otherwise produce another doomed

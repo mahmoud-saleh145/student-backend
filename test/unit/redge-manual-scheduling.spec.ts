@@ -3,6 +3,9 @@ import { VideosService } from '../../src/modules/videos/videos.service';
 import { VideosController } from '../../src/modules/videos/videos.controller';
 import { ROLES_KEY } from '../../src/common/decorators/roles.decorator';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 describe('manual Redge scheduling', () => {
   function setup() {
     const findMany = jest.fn().mockResolvedValue([{ id: 'ready', sourceKey: 'source-a' }, { id: 'pending', sourceKey: 'source-b' }]);

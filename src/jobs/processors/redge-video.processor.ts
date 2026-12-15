@@ -2,8 +2,8 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { VideoStatus } from '@prisma/client';
-import { UnrecoverableError, type Job } from 'bullmq';
-import { mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
+import { mkdir, mkdtemp, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import type { VideoConfig } from '../../config/configuration';
@@ -11,7 +11,7 @@ import { PrismaService } from '../../database/prisma.service';
 import { deriveRedgeTrackKey } from '../../modules/playback/redge-keys';
 import { StorageService } from '../../modules/storage/storage.service';
 import { redgePrivateUploadFilter, redgePrivateUploadScope } from '../../modules/videos/redge-private-upload';
-import { redgeJobId, type RedgeJob } from '../../modules/videos/redge-upload-queue.service';
+import { redgeJobId, settleFailedRedgeUpload, type RedgeJob } from '../../modules/videos/redge-upload-queue.service';
 import { QUEUE_NAMES } from '../queue.constants';
 import { packageRedgeDash } from './redge-packaging';
 import { publishRedgeGeneration } from './redge-publication';
@@ -20,6 +20,9 @@ import { planRedgeRemux, prepareRedgeTracksFromHls, redgeRemuxAllowed, RedgeRemu
 import { redgeEncodeStageBudget, redgePackageStageBudget, redgeRemuxStageBudget, redgeResumeBudget } from './redge-scratch';
 import { prepareRedgeTracks } from './redge-source';
 import { ScratchGuard } from './scratch-guard';
+
+const MOBILE_WAIT_RECHECK_MS = 2 * 60_000;
+const MOBILE_WAIT_MAX_MS = 6 * 3600_000;
 
 @Processor(QUEUE_NAMES.redgeVideo, { concurrency: 1, lockDuration: 120_000, maxStalledCount: 2 })
 export class RedgeVideoProcessor extends WorkerHost {
@@ -32,7 +35,95 @@ export class RedgeVideoProcessor extends WorkerHost {
     private readonly scratch: ScratchGuard,
   ) { super(); }
 
-  async process(job: Job<RedgeJob>) {
+  onApplicationBootstrap(): void {
+    void this.cleanPublishedCheckpoints().catch(() => {
+      this.logger.warn('Could not scan Redge scratch for published checkpoints');
+    });
+  }
+
+  async cleanPublishedCheckpoints(): Promise<void> {
+    const base = this.scratchRoot();
+    const entries = await readdir(base, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^[a-f0-9]{64}-ready$/.test(entry.name)) continue;
+      const id = entry.name.slice(0, -'-ready'.length);
+      try {
+        const asset = await this.prisma.redgeDashAsset.findUnique({
+          where: { id },
+          select: { id: true, status: true, publishedAt: true, videoId: true, objectPrefix: true, heights: true },
+        });
+        if (asset?.status === 'READY' && asset.publishedAt) await this.cleanPublishedCheckpoint(asset);
+      } catch {
+        this.logger.warn('Could not verify Redge scratch cleanup for generation ' + id);
+      }
+    }
+  }
+
+  private scratchRoot(): string {
+    return resolve(this.config.getOrThrow<VideoConfig>('video').workDir, 'redge');
+  }
+
+  private async cleanPublishedCheckpoint(asset: {
+    id: string; videoId: string; objectPrefix: string; heights: number[];
+  }): Promise<void> {
+    const directory = join(this.scratchRoot(), asset.id + '-ready');
+    const local = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!local || asset.objectPrefix !== 'dash/' + asset.videoId + '/' + asset.id ||
+        !asset.heights.includes(480) || new Set(asset.heights).size !== asset.heights.length ||
+        asset.heights.some((height) => height !== 480 && height !== 720)) return;
+    const tracks = ['audio.mp4', ...asset.heights.map((height) => 'video-' + height + '.mp4')];
+    const names = ['manifest.mpd', ...tracks];
+    if (local.some((entry) => !entry.isFile() || (!names.includes(entry.name) && entry.name !== 'tracks.json'))) return;
+
+    const sizes = new Map(await Promise.all(names.map(async (name) => [
+      name, await this.storage.objectSizeStrict('media', asset.objectPrefix + '/' + name),
+    ] as const)));
+    if (names.some((name) => !sizes.get(name)) || sizes.get('manifest.mpd')! > 256 * 1024) return;
+    const manifest = await this.storage.getObjectBuffer('media', asset.objectPrefix + '/manifest.mpd');
+    const xml = manifest.toString('utf8');
+    const referenced = Array.from(xml.matchAll(/<BaseURL>([^<]+)<\/BaseURL>/g), ([, name]) => name);
+    if (manifest.length !== sizes.get('manifest.mpd') || !/<MPD\b[^>]*\btype="static"/.test(xml) ||
+        referenced.length !== tracks.length || tracks.some((track) => !referenced.includes(track))) return;
+    for (const entry of local) {
+      if (entry.name === 'tracks.json') continue;
+      const name = entry.name;
+      const file = await open(join(directory, name), 'r');
+      try {
+        const size = sizes.get(name)!;
+        if ((await file.stat()).size !== size) return;
+        const localBytes = Buffer.alloc(Math.min(size, 8 * 1024 * 1024));
+        for (let offset = 0; offset < size; offset += localBytes.length) {
+          const length = Math.min(localBytes.length, size - offset);
+          const { bytesRead } = await file.read(localBytes, 0, length, offset);
+          const remote = name === 'manifest.mpd' ? manifest : (await this.storage.getObjectRange(
+            'media', asset.objectPrefix + '/' + name, 'bytes=' + offset + '-' + (offset + length - 1),
+          )).body;
+          if (bytesRead !== length || !remote.equals(localBytes.subarray(0, length))) return;
+        }
+      } finally {
+        await file.close();
+      }
+    }
+
+    await this.removeScratch(directory, asset.id);
+  }
+
+  private async removeScratch(directory: string, generationId: string): Promise<void> {
+    try {
+      await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    } catch (error) {
+      this.logger.warn('Could not remove Redge scratch for generation ' + generationId +
+        ' (' + ((error as NodeJS.ErrnoException).code ?? 'unknown error') + ')');
+    }
+  }
+
+  async process(job: Job<RedgeJob>, token?: string) {
     const { generationId, retryNumber = 0 } = job.data;
     const enabled = this.config.get('REDGE_AUTO_PROCESS') === 'true' || this.config.get('REDGE_MANUAL_PROCESS') === 'true';
     const scope = enabled ? undefined : redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'));
@@ -57,11 +148,19 @@ export class RedgeVideoProcessor extends WorkerHost {
     });
     if (asset.status === 'READY') {
       await publishVideoReadiness();
+      if (asset.publishedAt) {
+        await this.cleanPublishedCheckpoint(asset).catch(() => {
+          this.logger.warn('Could not verify Redge scratch cleanup for generation ' + generationId);
+        });
+      }
       return;
     }
-    const fail = () => this.prisma.redgeDashAsset.updateMany({
-      where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'FAILED' },
-    });
+    const fail = async () => {
+      await this.prisma.redgeDashAsset.updateMany({
+        where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'FAILED' },
+      });
+      await settleFailedRedgeUpload(this.prisma, asset.id);
+    };
     const sourceKey = asset.sourceKey;
     if (!sourceKey || asset.video.sourceKey !== sourceKey || asset.video.deletedAt || asset.video.status === VideoStatus.ARCHIVED) {
       await fail();
@@ -75,12 +174,18 @@ export class RedgeVideoProcessor extends WorkerHost {
     // root must not claim it: retrying later on a correctly configured worker
     // is safe, while failing it would strand an otherwise valid generation.
     if (!root) throw new Error(`Redge key root "${asset.rootId}" is not configured on this worker`);
+    if (await this.shouldWaitForMobile(job, asset.videoId, sourceKey)) {
+      this.logger.log({ event: 'redge_waiting_for_mobile', generationId, videoId: asset.videoId });
+      // Not an attempt: BullMQ puts the same job back, due later.
+      await job.moveToDelayed(Date.now() + MOBILE_WAIT_RECHECK_MS, token);
+      throw new DelayedError();
+    }
     const claimed = await this.prisma.redgeDashAsset.updateMany({
       where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'PROCESSING' },
     });
     if (claimed.count !== 1) return;
 
-    const base = resolve(cfg.workDir, 'redge');
+    const base = this.scratchRoot();
     const checkpoint = join(base, asset.id + '-ready');
     let stage = 'preflight';
     let attempt: string | undefined;
@@ -184,8 +289,8 @@ export class RedgeVideoProcessor extends WorkerHost {
       stage = 'publication';
       await publishRedgeGeneration({ videoId: asset.videoId, generationId, sourceKey, directory: checkpoint, heights },
         this.storage, this.prisma.redgeDashAsset);
+      await this.removeScratch(checkpoint, generationId);
       await publishVideoReadiness();
-      await rm(checkpoint, { recursive: true, force: true }).catch(() => undefined);
     } catch (error) {
       if (error instanceof UnrecoverableError) throw error;
       if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) await fail();
@@ -201,8 +306,23 @@ export class RedgeVideoProcessor extends WorkerHost {
     } finally {
       stopWatch?.();
       await release?.().catch(() => undefined);
-      if (attempt) await rm(attempt, { recursive: true, force: true }).catch(() => undefined);
+      if (attempt) await this.removeScratch(attempt, generationId);
     }
+  }
+
+  /**
+   * A new upload reaches this queue before its mobile HLS exists. Starting then
+   * would always take the full encode, so wait for the fast path while the
+   * mobile pipeline is still working on this very file. Bounded: a paused or
+   * stuck mobile queue ends in the normal encode.
+   */
+  private async shouldWaitForMobile(job: Job<RedgeJob>, videoId: string, sourceKey: string): Promise<boolean> {
+    if (!redgeRemuxAllowed(this.config, videoId) || !(Date.now() - job.timestamp < MOBILE_WAIT_MAX_MS)) return false;
+    const video = await this.prisma.video.findFirst({
+      where: { id: videoId, sourceKey, deletedAt: null, mobileStatus: { in: ['QUEUED', 'PROCESSING'] } },
+      select: { id: true },
+    });
+    return video !== null;
   }
 
   /** The mobile HLS state a remux reads; `mark` changes whenever the mobile pipeline rewrites or re-keys it. */

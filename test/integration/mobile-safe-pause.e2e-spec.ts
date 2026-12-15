@@ -44,6 +44,9 @@ import { RedisService } from '../../src/redis/redis.service';
 
 import { API, bootstrapTestApp, createCourse, createUser, enroll, errorCode, http, login, resetDatabase, shutdownTestApp } from './helpers';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 const REDIS_PREFIX = process.env.REDIS_PREFIX ?? 'edu';
 if (!/test/i.test(REDIS_PREFIX)) {
   throw new Error(
