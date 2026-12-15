@@ -8,6 +8,9 @@ import { GUMLET_JOB_POLL_BUDGET_MS, GumletIngestService } from 'src/modules/vide
 import { MAX_SOURCE_BYTES, VideosService } from 'src/modules/videos/videos.service';
 import { buildDrmVerification } from './helpers/drm-doubles';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * A Gumlet asset that was DELETED at the provider.
  *

@@ -9,6 +9,9 @@ import type { WithTransientDeferral } from '../../src/jobs/transient-deferral';
 import { MOBILE_MAX_STALLED_COUNT } from '../../src/jobs/processors/mobile-video.processor';
 import { JOB, controllableTranscoder, jobData, processorFor, world } from './helpers/mobile-claim-world';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * REAL BullMQ against a LOCAL Redis: a database outage, then a worker crash
  * mid-job and a restart, with the real VideoProcessor.
@@ -65,7 +68,7 @@ describeReal('real queue: outage deferral, crash and restart (no lost or duplica
   };
 
   function startWorker(processFromJob: jest.Mock) {
-    const videos = { markProcessing: jest.fn(async () => true), markFailed: jest.fn(async () => true), markReady: jest.fn() };
+    const videos = { divertFromLegacyWebJob: jest.fn(async () => false), markProcessing: jest.fn(async () => true), markFailed: jest.fn(async () => true), markReady: jest.fn() };
     const processor = new VideoProcessor(
       { run: jest.fn() } as never,
       videos as never,

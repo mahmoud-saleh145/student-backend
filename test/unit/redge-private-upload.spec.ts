@@ -1,5 +1,8 @@
 import { RedgeUploadQueue } from '../../src/modules/videos/redge-upload-queue.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 describe('private automatic Redge upload', () => {
   const course = 'c' + 'a'.repeat(24);
   const video = 'c' + 'b'.repeat(24);

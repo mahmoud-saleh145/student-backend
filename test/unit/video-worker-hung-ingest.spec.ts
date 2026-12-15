@@ -12,6 +12,9 @@ import {
 } from 'src/jobs/processors/video.processor';
 import { GumletCreationOutcomeUnknownError } from 'src/modules/playback/gumlet-drm.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 jest.mock('node:fs/promises', () => ({
   mkdir: jest.fn(async () => undefined),
   rm: jest.fn(async () => undefined),
@@ -43,6 +46,7 @@ jest.mock('node:fs/promises', () => ({
 
 function harness(processFromJob: jest.Mock) {
   const videos = {
+    divertFromLegacyWebJob: jest.fn(async () => false),
     markProcessing: jest.fn(async () => true),
     markReady: jest.fn(async () => undefined),
     markFailed: jest.fn(async () => true),

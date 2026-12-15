@@ -11,6 +11,9 @@
  */
 import { VideosService } from '../../src/modules/videos/videos.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 type Row = Record<string, unknown>;
 
 const ACTOR = { id: 'stf_1', role: 'TEACHER' } as never;

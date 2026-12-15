@@ -6,6 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
 import type { Queue } from 'bullmq';
 
+import { gumletProcessingEnabled } from '../../config/gumlet-processing';
 import { PrismaService } from '../../database/prisma.service';
 import { QUEUE_NAMES } from '../../jobs/queue.constants';
 
@@ -27,6 +28,23 @@ export type RedgeJob = { generationId: string; retryNumber?: number };
 
 export function redgeJobId(generationId: string, retryNumber: number): string {
   return retryNumber === 0 ? generationId : generationId + '-retry-' + retryNumber;
+}
+
+/**
+ * A Redge-only lecture has no other web pipeline, so its web side has failed
+ * too. Recording that releases the app-only "new video" announcement, which
+ * waits for the web side to settle. A later successful retry sets READY.
+ */
+export async function settleFailedRedgeUpload(prisma: Pick<PrismaService, 'redgeDashAsset' | 'video'>, generationId: string) {
+  const asset = await prisma.redgeDashAsset.findUnique({
+    where: { id: generationId }, select: { videoId: true, sourceKey: true, status: true },
+  });
+  if (asset?.status !== 'FAILED' || !asset.sourceKey) return;
+  await prisma.video.updateMany({
+    where: { id: asset.videoId, sourceKey: asset.sourceKey, drmProvider: 'redge', deletedAt: null,
+      status: { in: ['UPLOADING', 'QUEUED', 'PROCESSING'] } },
+    data: { status: 'FAILED', processingError: 'Redge processing failed. Use "Process with Redge" to try again.' },
+  });
 }
 
 @Injectable()
@@ -54,8 +72,17 @@ export class RedgeUploadQueue {
       this.config.get('REDGE_ROLLOUT_READY') === 'true';
   }
 
+  /**
+   * New uploads go to Redge when auto processing is on, and always once Gumlet
+   * processing is off (wherever Redge is enabled at all): there is no other
+   * web provider left for them.
+   */
+  acceptsUploads(): boolean {
+    return this.config.get('REDGE_AUTO_PROCESS') === 'true' || (!gumletProcessingEnabled() && this.isManualEnabled());
+  }
+
   async record(video: { id: string; sourceKey: string | null }, accepting: boolean, trigger: 'upload' | 'manual' = 'upload') {
-    const enabled = trigger === 'manual' ? this.isManualEnabled() : this.config.get('REDGE_AUTO_PROCESS') === 'true';
+    const enabled = trigger === 'manual' ? this.isManualEnabled() : this.acceptsUploads();
     if (!video.sourceKey) return;
     const scope = enabled || trigger !== 'upload' ? undefined :
       redgePrivateUploadScope(this.config.get('REDGE_PRIVATE_AUTO_UPLOAD'));
@@ -134,6 +161,7 @@ export class RedgeUploadQueue {
         await this.prisma.redgeDashAsset.updateMany({
           where: { id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'FAILED' },
         });
+        await settleFailedRedgeUpload(this.prisma, id);
       }
     }
   }

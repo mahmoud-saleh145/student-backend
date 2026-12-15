@@ -248,6 +248,9 @@ export class EnvironmentVariables {
    */
   @toBool() @IsBoolean() @IsOptional() GUMLET_MONITOR_ENABLED?: boolean;
 
+  /** Rollback only: allows NEW work to be sent to Gumlet. Off when unset. */
+  @IsOptional() @IsIn(['true', 'false']) GUMLET_PROCESSING_ENABLED?: 'true' | 'false';
+
   // Redge switches stay opt-in and retain their literal string form.
   @IsOptional() @IsIn(['true', 'false']) REDGE_AUTO_PROCESS?: 'true' | 'false';
   @IsOptional() @IsString() REDGE_PRIVATE_AUTO_UPLOAD?: string;

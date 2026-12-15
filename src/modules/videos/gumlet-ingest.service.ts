@@ -4,6 +4,7 @@ import { VideoStatus, type UserRole } from '@prisma/client';
 
 import { AppException } from '../../common/errors/app.exception';
 import { ErrorCode } from '../../common/errors/error-codes';
+import { assertGumletProcessingEnabled } from '../../config/gumlet-processing';
 import type { VideoConfig } from '../../config/configuration';
 import { PrismaService, notDeleted } from '../../database/prisma.service';
 import {
@@ -389,6 +390,7 @@ export class GumletIngestService {
       const state = await this.sync(videoId, { signal: options.signal });
       return { assetId: state.assetId, status: state.status };
     }
+    assertGumletProcessingEnabled();
 
     if (!this.gumlet.isAssetApiConfigured()) {
       throw new AppException(ErrorCode.VIDEO_PROCESSING_FAILED, {
@@ -876,6 +878,7 @@ export class GumletIngestService {
       actor?: { id: string; role: UserRole };
     } = {},
   ): Promise<{ assetId: string; status: string }> {
+    assertGumletProcessingEnabled();
     const video = await this.prisma.video.findFirst({
       where: { id: videoId, ...notDeleted },
       select: {

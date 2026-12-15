@@ -22,6 +22,9 @@ import { GUMLET_JOB_POLL_BUDGET_MS,
 } from 'src/modules/videos/gumlet-ingest.service';
 import { buildDrmVerification, fetchManifestViaGlobalFetch } from './helpers/drm-doubles';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 jest.mock('node:fs/promises', () => ({
   mkdir: jest.fn(async () => undefined),
   rm: jest.fn(async () => undefined),
@@ -737,6 +740,7 @@ describe('GumletDrmService.createAsset without an answer', () => {
 
 function processorHarness(processFromJob: jest.Mock, markProcessing?: jest.Mock) {
   const videos = {
+    divertFromLegacyWebJob: jest.fn(async () => false),
     markProcessing: markProcessing ?? jest.fn(async () => true),
     markReady: jest.fn(async () => undefined),
     markFailed: jest.fn(async () => undefined),
