@@ -85,7 +85,11 @@ export class SectionsService {
             // Attachment rows, so a reused asset can be reported as such instead
             // of masquerading as a fresh upload to this lecture.
             videoLinks: {
+              // Links to deleted videos (an upload that was later removed) are
+              // skipped here, so they can never hide a live reused asset.
               where: { video: { deletedAt: null } },
+              // Deterministic when a lecture holds more than one live link.
+              orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
               select: {
                 lessonId: true,
                 video: {
@@ -118,8 +122,15 @@ export class SectionsService {
         // rather than implying the file was uploaded here. Both cases are a
         // real, attached video with its real metadata - the same row, the same
         // duration, the same processing status.
+        //
+        // `videoLinks` are THIS lecture's own attachment rows, so every one has
+        // `link.lessonId === lesson.id`. What makes an attachment a reuse is
+        // that the VIDEO was uploaded to another lecture (`video.lessonId`,
+        // null once its origin lecture detached it). Comparing the link's own
+        // lessonId - as this used to - never matched, so every reused lecture
+        // reported `video: null` and the dashboard showed no statuses for it.
         const reused = !ownedLive
-          ? videoLinks.find((link) => link.lessonId !== lesson.id)?.video ?? null
+          ? videoLinks.find((link) => link.video.lessonId !== lesson.id)?.video ?? null
           : null;
 
         const shown = ownedLive ?? reused;
