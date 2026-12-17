@@ -11,6 +11,18 @@ export type RedgeRequestKind = 'license' | 'certificate';
  */
 export type RedgeRequestOutcome = 'ok' | 'http_4xx' | 'http_5xx' | 'timeout' | 'transport' | 'invalid_response';
 
+/** What the web player reports for one Redge playback (all bounded by the DTO). */
+export type RedgeClientStats = {
+  playingSeconds: number;
+  loads: number;
+  expiryReloads: number;
+  licenceRequests: number;
+  certificateRequests: number;
+  segmentRecoveries: number;
+  /** Shaka error name that ended playback, if one did. */
+  fatal?: string;
+};
+
 /** Day counters are kept ~2 months, month counters ~13 months. */
 const DAY_TTL_SECONDS = 70 * 24 * 3600;
 const MONTH_TTL_SECONDS = 400 * 24 * 3600;
@@ -70,6 +82,41 @@ export class RedgeUsageTelemetry {
           pipeline.hincrby(key, `license:granted:${grantedBucket(granted)}`, 1);
           pipeline.hincrby(key, 'license:granted_seconds', granted);
         }
+      }
+      pipeline.expire(day, DAY_TTL_SECONDS);
+      pipeline.expire(month, MONTH_TTL_SECONDS);
+      void pipeline.exec().catch((error: Error) => {
+        this.logger.warn({ event: 'redge_usage_counter_failed', reason: error.name });
+      });
+    } catch (error) {
+      this.logger.warn({ event: 'redge_usage_counter_failed', reason: (error as Error).name });
+    }
+  }
+  /**
+   * Player-side counters reported by the web player for one Redge playback
+   * (see RedgeClientStatsDto). Aggregated into the same day/month hashes
+   * under `client:*` fields: totals only, never who reported them. Lets the
+   * report divide licences, reloads and failures by watched hours.
+   */
+  recordClient(stats: RedgeClientStats, now = new Date()): void {
+    const iso = now.toISOString();
+    const day = this.redis.key('redge-usage', 'day', iso.slice(0, 10));
+    const month = this.redis.key('redge-usage', 'month', iso.slice(0, 7));
+    const fields: [string, number][] = [
+      ['client:reports', 1],
+      ['client:playing_seconds', stats.playingSeconds],
+      ['client:loads', stats.loads],
+      ['client:expiry_reloads', stats.expiryReloads],
+      ['client:licence_requests', stats.licenceRequests],
+      ['client:certificate_requests', stats.certificateRequests],
+      ['client:segment_recoveries', stats.segmentRecoveries],
+    ];
+    if (stats.fatal) fields.push([`client:fatal:${stats.fatal}`, 1]);
+    this.logger.log({ event: 'redge_client_stats', ...stats });
+    try {
+      const pipeline = this.redis.client.pipeline();
+      for (const key of [day, month]) {
+        for (const [field, value] of fields) if (value > 0) pipeline.hincrby(key, field, value);
       }
       pipeline.expire(day, DAY_TTL_SECONDS);
       pipeline.expire(month, MONTH_TTL_SECONDS);

@@ -43,6 +43,29 @@ function summarise(hash) {
     grantedBuckets: Object.fromEntries(Object.entries(hash)
       .filter(([field]) => field.startsWith('license:granted:'))
       .map(([field, value]) => [field.slice('license:granted:'.length), Number(value)])),
+    // Reported by web players (client:* fields); per watched hour where known.
+    player: (() => {
+      const hours = n('client:playing_seconds') / 3600;
+      const perHour = (value) => (hours > 0 ? Math.round((value / hours) * 100) / 100 : null);
+      return {
+        reports: n('client:reports'),
+        watchedHours: Math.round(hours * 100) / 100,
+        loads: n('client:loads'),
+        expiryReloads: n('client:expiry_reloads'),
+        licenceRequests: n('client:licence_requests'),
+        certificateRequests: n('client:certificate_requests'),
+        segmentRecoveries: n('client:segment_recoveries'),
+        fatal: Object.fromEntries(Object.entries(hash)
+          .filter(([field]) => field.startsWith('client:fatal:'))
+          .map(([field, value]) => [field.slice('client:fatal:'.length), Number(value)])),
+        perWatchedHour: {
+          redgeLicencesSent: perHour(sent('license')),
+          redgeCertificatesSent: perHour(sent('certificate')),
+          expiryReloads: perHour(n('client:expiry_reloads')),
+          playerLicenceRequests: perHour(n('client:licence_requests')),
+        },
+      };
+    })(),
   };
 }
 
