@@ -1,7 +1,8 @@
 import { open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { Injectable, Logger, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { RedgeUsageTelemetry, type RedgeRequestOutcome } from './redge-usage-telemetry.service';
 
 const endpoint = 'https://cloud-api.redge.media/api-services/v2/ls/wv';
 
@@ -15,7 +16,10 @@ export type RedgeTrackKey = {
 @Injectable()
 export class RedgeWidevineService {
   private readonly logger = new Logger(RedgeWidevineService.name);
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    @Optional() private readonly usage?: RedgeUsageTelemetry,
+  ) {}
 
   certificate(challenge: Buffer): Promise<Buffer> {
     return this.request('/certificate', challenge, {});
@@ -43,10 +47,10 @@ export class RedgeWidevineService {
         soft_enforce_playback_duration: false,
         soft_enforce_rental_duration: false,
       },
-    });
+    }, duration);
   }
 
-  private async request(path: '' | '/certificate', challenge: Buffer, options: object): Promise<Buffer> {
+  private async request(path: '' | '/certificate', challenge: Buffer, options: object, grantedSeconds?: number): Promise<Buffer> {
     const enabled = this.config.get<string>('REDGE_WIDEVINE_ENABLED') === 'true';
     const code = this.config.get<string>('REDGE_WIDEVINE_AUTH_CODE')?.trim();
     if (!enabled || !code || !/^[\x21-\x7e]+$/.test(code)) {
@@ -87,6 +91,7 @@ export class RedgeWidevineService {
       if (typeof payload !== 'string' || !payload.length) throw new Error('Invalid payload');
       const data = Buffer.from(payload, 'base64');
       if (!data.length || data.toString('base64') !== payload) throw new Error('Invalid payload');
+      this.recordUsage(path, 'ok', upstreamStatus, started, grantedSeconds);
       return data;
     } catch (error) {
       const code = error instanceof Error ? (error.cause as { code?: unknown } | undefined)?.code : undefined;
@@ -101,7 +106,29 @@ export class RedgeWidevineService {
         transportCode: typeof code === 'string' && transportCodes.includes(code) ? code : undefined,
         elapsedMs: Math.round(performance.now() - started),
       });
+      const outcome: RedgeRequestOutcome = signal.aborted ? 'timeout'
+        : phase === 'transport' ? 'transport'
+          : phase === 'upstream_http' && upstreamStatus !== undefined && !(upstreamStatus >= 200 && upstreamStatus < 300)
+            ? (upstreamStatus >= 500 ? 'http_5xx' : 'http_4xx')
+            : 'invalid_response';
+      this.recordUsage(path, outcome, upstreamStatus, started);
       throw new ServiceUnavailableException('Widevine provider request failed');
+    }
+  }
+
+  /** Every request that was sent to Redge is counted once, whatever its outcome. Never throws. */
+  private recordUsage(path: '' | '/certificate', outcome: RedgeRequestOutcome, upstreamStatus: number | undefined,
+    started: number, grantedSeconds?: number): void {
+    try {
+      this.usage?.record({
+        kind: path === '/certificate' ? 'certificate' : 'license',
+        outcome,
+        upstreamStatus,
+        grantedSeconds,
+        elapsedMs: Math.round(performance.now() - started),
+      });
+    } catch {
+      // Telemetry must never change a licence outcome.
     }
   }
 
