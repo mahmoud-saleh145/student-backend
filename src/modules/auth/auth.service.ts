@@ -514,6 +514,9 @@ export class AuthService {
     const proof = boundKey && proofDevice
       ? verifyRefreshRecoveryProof(boundKey, meta.refreshRecoveryProof, hash)
       : null;
+    // The enrolled phone, with a wrong clock. Nothing is issued or spent, and
+    // the family is not revoked: a replayed old proof gains nothing from this.
+    if (proof === 'stale') throw new AppException(ErrorCode.REFRESH_PROOF_RETRY);
 
     if (stored.usedAt && !proof) {
       // Already rotated. This is the single-use guarantee doing its job — but it
@@ -619,7 +622,23 @@ export class AuthService {
           },
           data: { recoveryNonces: { push: proof.nonce }, recoveryRemaining: { decrement: 1 } },
         });
-        if (accepted.count !== 1) throw new AppException(ErrorCode.SESSION_EXPIRED);
+        if (accepted.count !== 1) {
+          // Android's HTTP stack may resend one request by itself when a
+          // connection drops. That copy gets no credentials, but it is no
+          // reason to end a session whose successor is still unspent.
+          const resent = await tx.refreshToken.count({
+            where: {
+              id: stored.id,
+              revokedAt: null,
+              recoveryOperation: proof.operation,
+              recoveryNonces: { has: proof.nonce },
+              replacedBy: { is: { id: successor.id, usedAt: null, revokedAt: null } },
+            },
+          });
+          throw new AppException(
+            resent ? ErrorCode.REFRESH_PROOF_RETRY : ErrorCode.SESSION_EXPIRED,
+          );
+        }
         await this.renewRefreshSession(tx, stored.sessionId, user, undefined, proofDevice);
       });
       return response;

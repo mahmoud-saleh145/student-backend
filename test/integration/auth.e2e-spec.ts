@@ -338,6 +338,160 @@ describe('auth', () => {
       await attempt(issued, nextOperation).expect(401);
     });
 
+    describe('with an enrolled recovery key', () => {
+      const bodyOf = (res: { body: any }) => res.body.data ?? res.body;
+
+      async function enrol(enabled = 'true') {
+        const user = await createUser(prisma);
+        const deviceKey = `device-${randomBytes(6).toString('hex')}`;
+        await createDevice(prisma, user.id, deviceKey);
+        const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+        const pub = Buffer.from(publicKey.export({ format: 'jwk' }).x!, 'base64url').toString('hex');
+        const signIn = async (flag = enabled) => {
+          const before = process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED;
+          process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED = flag;
+          try {
+            const res = await http(app).post(API + '/auth/login')
+              .set('X-Device-Id', deviceKey).set('X-Device-Platform', 'android')
+              .set('X-Refresh-Recovery-Key', pub)
+              .send({ phone: user.phone, password: TEST_PASSWORD }).expect(200);
+            return bodyOf(res) as { refreshToken: string; refreshRecovery?: true };
+          } finally {
+            if (before === undefined) delete process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED;
+            else process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED = before;
+          }
+        };
+        const operation = randomBytes(16).toString('hex');
+        const prove = (refreshToken: string, skewSeconds = 0, op = operation, signer = privateKey) => {
+          const nonce = randomBytes(16).toString('hex');
+          const at = Math.floor(Date.now() / 1000) + skewSeconds;
+          const hash = createHash('sha256').update(refreshToken).digest('hex');
+          const message = ['student-center:refresh:v1', hash, op, nonce, at].join('\n');
+          return [op, nonce, at, sign(null, Buffer.from(message), signer).toString('hex')].join('.');
+        };
+        const send = (refreshToken: string, proof?: string, device = deviceKey) => {
+          const req = http(app).post(API + '/auth/refresh')
+            .set('X-Device-Id', device).set('X-Device-Platform', 'android');
+          if (proof) req.set('X-Refresh-Recovery-Proof', proof);
+          return req.send({ refreshToken });
+        };
+        const active = () => prisma.session.count({ where: { userId: user.id, status: 'ACTIVE' } });
+        return { user, deviceKey, signIn, prove, send, active };
+      }
+
+      it.each([-3600, -31, 45, 3600])(
+        'asks a phone whose clock is %i s out to sign again, then rotates normally',
+        async (skew) => {
+          const { signIn, prove, send, active } = await enrol();
+          const { refreshToken } = await signIn();
+
+          const refused = await send(refreshToken, prove(refreshToken, skew)).expect(409);
+          expect(refused.body.code).toBe('REFRESH_PROOF_RETRY');
+          expect(JSON.stringify(refused.body)).not.toContain('eyJ');
+          // The envelope's own timestamp is what the client corrects itself from.
+          expect(Math.abs(Date.parse(refused.body.timestamp) - Date.now())).toBeLessThan(5_000);
+          // Refusing changed nothing: the token is unspent and the session lives.
+          const row = await prisma.refreshToken.findFirstOrThrow({
+            where: { tokenHash: createHash('sha256').update(refreshToken).digest('hex') },
+          });
+          expect(row).toMatchObject({ usedAt: null, revokedAt: null });
+          expect(await active()).toBe(1);
+
+          const ok = await send(refreshToken, prove(refreshToken)).expect(200);
+          expect(bodyOf(ok).refreshToken).toBeTruthy();
+        },
+      );
+
+      it('recovers a lost reply even when the retry is first signed with a wrong clock', async () => {
+        const { signIn, prove, send, active } = await enrol();
+        const { refreshToken } = await signIn();
+        const lost = await send(refreshToken, prove(refreshToken)).expect(200);
+        // Past the bearer-only grace, where a spent token used to end the session.
+        await prisma.refreshToken.updateMany({
+          where: { tokenHash: createHash('sha256').update(refreshToken).digest('hex') },
+          data: { recoveryUntil: new Date(Date.now() + 60_000) },
+        });
+        await send(refreshToken, prove(refreshToken, 7200)).expect(409);
+        const again = await send(refreshToken, prove(refreshToken)).expect(200);
+        expect(bodyOf(again).refreshToken).toBe(bodyOf(lost).refreshToken);
+        expect(await active()).toBe(1);
+      });
+
+      it('gives a resent copy of the same request no credentials, and does not end the session', async () => {
+        const { signIn, prove, send, active } = await enrol();
+        const { refreshToken } = await signIn();
+        const proof = prove(refreshToken);
+        const first = await send(refreshToken, proof).expect(200);
+        for (let i = 0; i < 2; i += 1) {
+          const replay = await send(refreshToken, proof).expect(409);
+          expect(replay.body.code).toBe('REFRESH_PROOF_RETRY');
+          expect(JSON.stringify(replay.body)).not.toContain('eyJ');
+        }
+        expect(await active()).toBe(1);
+        const fresh = await send(refreshToken, prove(refreshToken)).expect(200);
+        expect(bodyOf(fresh).refreshToken).toBe(bodyOf(first).refreshToken);
+      });
+
+      it('lets one of several simultaneous copies through and creates one successor', async () => {
+        const { user, signIn, prove, send, active } = await enrol();
+        const { refreshToken } = await signIn();
+        const proof = prove(refreshToken);
+        const copies = await Promise.all([1, 2, 3, 4].map(() => send(refreshToken, proof)));
+        expect(copies.map((r) => r.status).sort()).toEqual([200, 409, 409, 409]);
+        const distinct = await Promise.all(
+          [1, 2, 3, 4].map(() => send(refreshToken, prove(refreshToken)).expect(200)),
+        );
+        const issued = new Set(distinct.map((r) => bodyOf(r).refreshToken));
+        expect(issued.size).toBe(1);
+        expect(await prisma.refreshToken.count({ where: { userId: user.id } })).toBe(2);
+        expect(await active()).toBe(1);
+      });
+
+      it('still refuses a wrong key, a wrong device, a missing proof and a revoked session', async () => {
+        const { user, signIn, prove, send } = await enrol();
+        const { refreshToken } = await signIn();
+        const thief = generateKeyPairSync('ed25519').privateKey;
+        for (const skew of [0, 3600]) {
+          await send(refreshToken, prove(refreshToken, skew, 'd'.repeat(32), thief)).expect(401);
+          await send(refreshToken, prove(refreshToken, skew), 'another-phone').expect(401);
+        }
+        await send(refreshToken).expect(401);
+        await prisma.refreshToken.updateMany({
+          where: { userId: user.id }, data: { revokedAt: new Date() },
+        });
+        await send(refreshToken, prove(refreshToken, 3600)).expect(401);
+        await send(refreshToken, prove(refreshToken)).expect(401);
+      });
+
+      it('keeps bearer sessions working, and enrols at the next sign-in on the same device', async () => {
+        const { user, deviceKey, signIn, prove, send, active } = await enrol();
+        // Signed in before the feature was switched on (or on Build 12).
+        const old = await signIn('false');
+        expect(old.refreshRecovery).toBeUndefined();
+        const next = bodyOf(await send(old.refreshToken).expect(200)).refreshToken as string;
+        // Switching enrolment on does not touch that session.
+        const before = process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED;
+        process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED = 'true';
+        try {
+          const after = bodyOf(await send(next).expect(200)).refreshToken as string;
+          await send(after).expect(200);
+        } finally {
+          if (before === undefined) delete process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED;
+          else process.env.REFRESH_RECOVERY_ENROLLMENT_ENABLED = before;
+        }
+        expect(await active()).toBeGreaterThanOrEqual(1);
+
+        const bound = await signIn('true');
+        expect(bound.refreshRecovery).toBe(true);
+        const devices = await prisma.device.findMany({ where: { userId: user.id } });
+        expect(devices).toHaveLength(1);
+        expect(devices[0]).toMatchObject({ deviceKey, status: 'ACTIVE' });
+
+        // Switching enrolment off again strands nobody who already enrolled.
+        await send(bound.refreshToken, prove(bound.refreshToken)).expect(200);
+      });
+    });
+
     it('leaves the predecessor usable when profile preparation fails', async () => {
       const user = await createUser(prisma);
       const session = await login(app, user.phone);

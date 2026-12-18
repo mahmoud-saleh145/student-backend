@@ -24,6 +24,13 @@ export enum ErrorCode {
   INVALID_CREDENTIALS = 'INVALID_CREDENTIALS',
   UNAUTHORIZED = 'UNAUTHORIZED',
   SESSION_EXPIRED = 'SESSION_EXPIRED',
+  /**
+   * The refresh proof is genuine but cannot be accepted as it stands: it was
+   * signed outside the time window, or this exact proof was already used. The
+   * session is untouched. Sign a fresh one, with the clock corrected from this
+   * response's `timestamp`, and ask again. Deliberately not a 401.
+   */
+  REFRESH_PROOF_RETRY = 'REFRESH_PROOF_RETRY',
   ACCOUNT_DISABLED = 'ACCOUNT_DISABLED',
   ACCOUNT_PENDING = 'ACCOUNT_PENDING',
   /**
@@ -133,6 +140,7 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
   [ErrorCode.INVALID_CREDENTIALS]: 401,
   [ErrorCode.UNAUTHORIZED]: 401,
   [ErrorCode.SESSION_EXPIRED]: 401,
+  [ErrorCode.REFRESH_PROOF_RETRY]: 409,
   [ErrorCode.ACCOUNT_DISABLED]: 403,
   [ErrorCode.ACCOUNT_PENDING]: 403,
   [ErrorCode.ACCOUNT_DELETION_PENDING]: 403,
@@ -206,6 +214,7 @@ export const ERROR_MESSAGE: Record<ErrorCode, string> = {
   [ErrorCode.INVALID_CREDENTIALS]: 'Phone number or password is incorrect',
   [ErrorCode.UNAUTHORIZED]: 'Authentication required',
   [ErrorCode.SESSION_EXPIRED]: 'Session is no longer valid',
+  [ErrorCode.REFRESH_PROOF_RETRY]: 'Sign a fresh refresh proof and retry',
   [ErrorCode.ACCOUNT_DISABLED]: 'Account has been disabled',
   [ErrorCode.ACCOUNT_PENDING]: 'Account is awaiting activation',
   [ErrorCode.ACCOUNT_DELETION_PENDING]: 'This account is scheduled for deletion',

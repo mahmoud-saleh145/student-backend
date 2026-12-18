@@ -18,8 +18,25 @@ describe('refresh recovery proof', () => {
     expect(verify()(key, proof, tokenHash, time)).toEqual({ operation: op, nonce });
   });
 
-  it('refuses a proof outside its validity interval or for a different credential', () => {
-    expect(verify()(key, proof, tokenHash, time + 61)).toBeNull();
-    expect(verify()(key, proof, 'c'.repeat(64), time)).toBeNull();
+  it.each([-30, -25, 25, 30])('accepts a device clock %i s away from the server', (skew) => {
+    expect(verify()(key, proof, tokenHash, time + skew)).toEqual({ operation: op, nonce });
+  });
+
+  it.each([-86_400, -3600, -31, 31, 61, 300, 3600, 86_400])(
+    'never accepts a proof %i s away, but recognises whose it is',
+    (skew) => {
+      expect(verify()(key, proof, tokenHash, time + skew)).toBe('stale');
+    },
+  );
+
+  it('reports nothing about timing for a credential or key the proof was not signed for', () => {
+    const other = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x!;
+    const otherKey = Buffer.from(other, 'base64url').toString('hex');
+    for (const at of [time, time + 3600]) {
+      expect(verify()(key, proof, 'c'.repeat(64), at)).toBeNull();
+      expect(verify()(otherKey, proof, tokenHash, at)).toBeNull();
+      expect(verify()(key, proof.replace(String(time), String(time + 3600)), tokenHash, at)).toBeNull();
+      expect(verify()(key, undefined, tokenHash, at)).toBeNull();
+    }
   });
 });
