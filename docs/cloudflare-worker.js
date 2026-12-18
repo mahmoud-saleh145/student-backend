@@ -58,6 +58,9 @@
  *     [vars]
  *     API_ORIGIN = "https://api.example.com"
  *     TICKET_CHECK = "true"
+ *     # Optional, OFF when unset: reuse a clear Redge DASH "live" answer for
+ *     # 1-10 s (revocation reaches a segment that much later). Owner decision.
+ *     # REDGE_LIVE_CACHE_SECONDS = "5"
  *
  *   wrangler secret put MEDIA_SIGNING_KEY     # same value as the API's
  *   wrangler secret put EDGE_LIVENESS_SECRET  # same value as the API's
@@ -185,30 +188,37 @@ export default {
       if (env.TICKET_CHECK !== 'true' || !env.API_ORIGIN || !env.EDGE_LIVENESS_SECRET) {
         return deny(503, 'ticket_unverifiable', origin);
       }
-      let live;
-      try {
-        const [,,generation] = objectKey.split('/');
-        const video = objectKey.split('/')[1];
-        const params = new URLSearchParams({
-          ticket: tid, uid, sid, did, video, generation,
-          nonce: crypto.randomUUID(), ts: String(Date.now()),
-        });
-        const route = fixture ? '/verify-redge-ticket' : '/api/v1/playback/redge/edge-state';
-        const query = params.toString();
-        const path = route + '?' + query;
-        const proof = await hmacBase64Url(env.EDGE_LIVENESS_SECRET, path);
-        const response = await fetch(env.API_ORIGIN + (fixture ? path : route), {
-          ...(fixture ? {} : { method: 'POST', body: JSON.stringify({ query }) }),
-          headers: { 'x-redge-proof': proof, ...(fixture ? {} : { 'content-type': 'application/json' }) },
-          signal: AbortSignal.timeout(5000), redirect: 'manual',
-        });
-        if (response.status !== 200) return deny(503, 'ticket_unverifiable', origin);
-        const payload = await response.json();
-        live = payload?.data?.live ?? payload?.live;
-      } catch {
-        return deny(503, 'ticket_unverifiable', origin);
+      const [,,generation] = objectKey.split('/');
+      const video = objectKey.split('/')[1];
+      // Optional and OFF unless REDGE_LIVE_CACHE_SECONDS is set (see
+      // redgeLiveCache): a clear "live" answer for this exact grant may be
+      // reused for a few seconds. Refusals and failures are never reused.
+      const liveCache = fixture ? null : redgeLiveCache(env, [tid, uid, sid, did, video, generation]);
+      if (!liveCache || !(await liveCache.hit())) {
+        let live;
+        try {
+          const params = new URLSearchParams({
+            ticket: tid, uid, sid, did, video, generation,
+            nonce: crypto.randomUUID(), ts: String(Date.now()),
+          });
+          const route = fixture ? '/verify-redge-ticket' : '/api/v1/playback/redge/edge-state';
+          const query = params.toString();
+          const path = route + '?' + query;
+          const proof = await hmacBase64Url(env.EDGE_LIVENESS_SECRET, path);
+          const response = await fetch(env.API_ORIGIN + (fixture ? path : route), {
+            ...(fixture ? {} : { method: 'POST', body: JSON.stringify({ query }) }),
+            headers: { 'x-redge-proof': proof, ...(fixture ? {} : { 'content-type': 'application/json' }) },
+            signal: AbortSignal.timeout(5000), redirect: 'manual',
+          });
+          if (response.status !== 200) return deny(503, 'ticket_unverifiable', origin);
+          const payload = await response.json();
+          live = payload?.data?.live ?? payload?.live;
+        } catch {
+          return deny(503, 'ticket_unverifiable', origin);
+        }
+        if (live !== true) return deny(live === false ? 403 : 503, 'ticket_unverifiable', origin);
+        if (liveCache) ctx.waitUntil(liveCache.store());
       }
-      if (live !== true) return deny(live === false ? 403 : 503, 'ticket_unverifiable', origin);
     } else if (isLibraryTicket(tid)) {
       if (env.TICKET_CHECK !== 'true' || !env.API_ORIGIN) {
         return deny(503, 'ticket_unverifiable', origin);
@@ -500,6 +510,47 @@ async function libraryTicketIsLive(env, ctx, ticketId, userId, sid, did) {
     ),
   );
   return live;
+}
+
+/**
+ * Optional short reuse of a clear "live" answer for one Redge DASH grant.
+ *
+ * OFF unless REDGE_LIVE_CACHE_SECONDS is an integer from 1 to 10. While off,
+ * every DASH segment asks the API, exactly as before. While on, a `live: true`
+ * answer for this exact grant (ticket, user, session, device, video,
+ * generation) is reused for at most that many seconds in this data centre, so
+ * a revocation reaches a segment at most that late. A refusal, a timeout, a
+ * non-200 or a malformed answer is never stored, and nothing here turns a
+ * failed check into a pass: the gate stays fail-closed.
+ *
+ * Why it exists: the check is synchronous on every segment, and the API's
+ * latency at peak (P90 2-3 s, 5 s timeouts in 23 of the 60 minutes after
+ * 17:00Z on 2026-12-17) turns into 503s mid-lesson.
+ */
+function redgeLiveCache(env, fields) {
+  const raw = String(env.REDGE_LIVE_CACHE_SECONDS ?? '').trim();
+  if (!/^(?:[1-9]|10)$/.test(raw)) return null;
+  const key = new Request('https://redge-live.edu-media-gate.internal/' +
+    fields.map((value) => encodeURIComponent(value)).join('/'), { method: 'GET' });
+  return {
+    async hit() {
+      try {
+        const cached = await caches.default.match(key);
+        return Boolean(cached) && (await cached.text()) === 'live';
+      } catch {
+        return false;
+      }
+    },
+    store() {
+      try {
+        return caches.default.put(key, new Response('live', {
+          headers: { 'cache-control': 'max-age=' + raw, 'content-type': 'text/plain' },
+        })).catch(() => undefined);
+      } catch {
+        return Promise.resolve();
+      }
+    },
+  };
 }
 
 /**

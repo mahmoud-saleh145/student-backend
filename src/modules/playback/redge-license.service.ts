@@ -8,6 +8,7 @@ import type { AuthenticatedUser } from '../../common/types/request-context';
 import { RedisService } from '../../redis/redis.service';
 import { PlaybackService } from './playback.service';
 import { deriveRedgeTrackKey, type RedgeTrack } from './redge-keys';
+import { redgeLicenseSeconds } from './redge-license-policy';
 import { RedgeWidevineService } from './redge-widevine.service';
 
 export const REDGE_MAX_BASE64_CHALLENGE = Math.ceil((64 * 1024) / 3) * 4;
@@ -58,7 +59,9 @@ export class RedgeLicenseService {
       throw new ServiceUnavailableException('Widevine asset unavailable');
     }
 
-    const duration = Math.min(600, Math.floor((ticket.expiresAt.getTime() - Date.now()) / 1000));
+    // The live ticket authorised this request above; only the licence's CDM
+    // lifetime may outlast it (see redge-license-policy.ts).
+    const duration = redgeLicenseSeconds(this.config, user.id, ticket.expiresAt);
     if (duration < 1) throw new AppException(ErrorCode.PLAYBACK_DENIED);
     const challengeId = createHash('sha256').update(challenge).digest('hex');
     let reserved: string | null;

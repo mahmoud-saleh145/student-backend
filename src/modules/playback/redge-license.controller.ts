@@ -6,17 +6,33 @@ import { RedisService } from '../../redis/redis.service';
 import { PlaybackService } from './playback.service';
 import { createRedgeEdgeVerifier } from './redge-edge-verifier';
 import { Throttle } from '@nestjs/throttler';
-import { IsIn, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../../common/types/request-context';
 import { REDGE_MAX_BASE64_CHALLENGE, RedgeLicenseService } from './redge-license.service';
 import { RedgeManifestService } from './redge-manifest.service';
+import { RedgeUsageTelemetry } from './redge-usage-telemetry.service';
 
 class RedgeChallengeDto {
   @IsString() @MaxLength(64) videoId!: string;
   @IsIn(['certificate', 'license']) kind!: 'certificate' | 'license';
   @IsString() @MaxLength(REDGE_MAX_BASE64_CHALLENGE) payload!: string;
+}
+
+/**
+ * What the web player counted during one Redge playback since its last report
+ * (sent every few minutes and when the player closes). Counts only: no ticket,
+ * no position, nothing about the content. Bounds are generous for 10 minutes.
+ */
+class RedgeClientStatsDto {
+  @IsInt() @Min(0) @Max(900) playingSeconds!: number;
+  @IsInt() @Min(0) @Max(20) loads!: number;
+  @IsInt() @Min(0) @Max(50) expiryReloads!: number;
+  @IsInt() @Min(0) @Max(100) licenceRequests!: number;
+  @IsInt() @Min(0) @Max(100) certificateRequests!: number;
+  @IsInt() @Min(0) @Max(100) segmentRecoveries!: number;
+  @IsOptional() @Matches(/^[A-Z0-9_]{1,48}$/) fatal?: string;
 }
 
 @Controller('playback')
@@ -27,6 +43,7 @@ export class RedgeLicenseController {
     private readonly licenses: RedgeLicenseService,
     private readonly manifests: RedgeManifestService,
     private readonly config: ConfigService,
+    private readonly usage: RedgeUsageTelemetry,
     prisma: PrismaService,
     playback: PlaybackService,
     redis: RedisService,
@@ -48,6 +65,16 @@ export class RedgeLicenseController {
     const result = await this.verifyEdge(path, proof);
     if (result.status !== 200) throw new HttpException('DASH verification denied', result.status);
     return { live: result.live };
+  }
+
+  /** Player-side Redge counters (licences, reloads, failures per watched time). Best effort. */
+  @Post('redge/client-stats')
+  @HttpCode(200)
+  @Throttle({ default: { ttl: 60_000, limit: 12 } })
+  @Header('Cache-Control', 'private, no-store')
+  clientStats(@CurrentUser() _user: AuthenticatedUser, @Body() body: RedgeClientStatsDto): { ok: true } {
+    this.usage.recordClient({ ...body });
+    return { ok: true };
   }
 
   @Get('tickets/:ticketId/dash/:videoId/manifest.mpd')
