@@ -463,6 +463,20 @@ describe('auth', () => {
         await send(refreshToken, prove(refreshToken)).expect(401);
       });
 
+      it('treats a second operation on one token as a copied credential and revokes the family', async () => {
+        const { user, signIn, prove, send } = await enrol();
+        const { refreshToken } = await signIn();
+        const taken = bodyOf(await send(refreshToken, prove(refreshToken)).expect(200)).refreshToken as string;
+        // The app persists one operation per token, so only a copy makes another.
+        await send(refreshToken, prove(refreshToken, 0, 'e'.repeat(32))).expect(401);
+        await send(taken, prove(taken, 0, 'f'.repeat(32))).expect(401);
+        expect(
+          await prisma.securityEvent.count({
+            where: { userId: user.id, type: 'TOKEN_REUSE', severity: 'CRITICAL' },
+          }),
+        ).toBe(1);
+      });
+
       it('keeps bearer sessions working, and enrols at the next sign-in on the same device', async () => {
         const { user, deviceKey, signIn, prove, send, active } = await enrol();
         // Signed in before the feature was switched on (or on Build 12).

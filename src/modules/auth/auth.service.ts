@@ -518,7 +518,11 @@ export class AuthService {
     // the family is not revoked: a replayed old proof gains nothing from this.
     if (proof === 'stale') throw new AppException(ErrorCode.REFRESH_PROOF_RETRY);
 
-    if (stored.usedAt && !proof) {
+    // The app saves one operation before it sends and repeats only that one. A
+    // valid proof for another means the token and its key exist in two places.
+    const copied = Boolean(stored.usedAt && proof && proof.operation !== stored.recoveryOperation);
+
+    if (stored.usedAt && (!proof || copied)) {
       // Already rotated. This is the single-use guarantee doing its job — but it
       // cannot, on its own, distinguish a stolen token being replayed from one
       // browser firing two requests at the same instant. Both present the same
@@ -531,7 +535,7 @@ export class AuthService {
       // family is revoked exactly as before.
       const ageSeconds = (Date.now() - stored.usedAt.getTime()) / 1000;
 
-      if (ageSeconds <= this.cfg.refreshReuseGraceSeconds) {
+      if (!copied && ageSeconds <= this.cfg.refreshReuseGraceSeconds) {
         // An enrolled family must never downgrade to bearer-only recovery.
         if (boundKey) throw new AppException(ErrorCode.SESSION_EXPIRED);
         return this.reissueFromSuccessor(stored, meta);
@@ -545,7 +549,7 @@ export class AuthService {
         ipAddress: meta.ip,
         userAgent: meta.userAgent,
         message: 'Reuse of a rotated refresh token — revoking the token family',
-        metadata: { classification: 'after_grace', ageSeconds: Math.round(ageSeconds) },
+        metadata: { classification: copied ? 'second_operation' : 'after_grace', ageSeconds: Math.round(ageSeconds) },
       });
       await this.revokeFamily(stored.familyId, 'Refresh token reuse detected');
       throw new AppException(ErrorCode.SESSION_EXPIRED, {
@@ -582,7 +586,7 @@ export class AuthService {
 
     const successor = stored.usedAt ? stored.replacedBy : null;
     if (stored.usedAt && (
-      !proof || !proofDevice || !successor || proof.operation !== stored.recoveryOperation ||
+      !proof || !proofDevice || !successor ||
       !stored.recoveryUntil || stored.recoveryUntil.getTime() <= Date.now()
     )) throw new AppException(ErrorCode.SESSION_EXPIRED);
 
