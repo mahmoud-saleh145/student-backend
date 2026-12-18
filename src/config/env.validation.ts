@@ -119,6 +119,10 @@ export class EnvironmentVariables {
   @Type(() => Number) @IsInt() @Min(60) JWT_ACCESS_TTL = 900;
   @Type(() => Number) @IsInt() @Min(2592000) JWT_REFRESH_TTL = 2592000;
   @Type(() => Number) @IsInt() @Min(0) @Max(300) JWT_REFRESH_REUSE_GRACE_SECONDS = 30;
+  /// Lets a student's native app enroll a device key at password sign-in. Only
+  /// the exact value "true" turns it on. Turning it off strands nobody who has
+  /// already enrolled. Turn it on only once no older server instance is running.
+  @IsIn(['true', 'false']) REFRESH_RECOVERY_ENROLLMENT_ENABLED = 'false';
   @IsString() JWT_ISSUER = 'edu-platform';
   @IsString() JWT_AUDIENCE = 'edu-mobile';
 
