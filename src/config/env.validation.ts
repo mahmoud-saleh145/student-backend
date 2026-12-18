@@ -269,6 +269,16 @@ export class EnvironmentVariables {
   @IsOptional() @IsString() REDGE_LOCAL_REQUEST_BUDGET_DIR?: string;
   @IsOptional() @IsString() REDGE_LOCAL_REQUEST_LIMIT?: string;
   /**
+   * Widevine licence lifetime in seconds (300-7200). Unset keeps the previous
+   * behaviour: the licence ends with its playback ticket (at most 600 s).
+   */
+  @IsOptional() @Matches(/^\s*$|^(?:[3-9]\d{2}|[1-6]\d{3}|7[01]\d{2}|7200)$/, {
+    message: 'REDGE_LICENSE_DURATION_SECONDS must be empty or an integer from 300 to 7200',
+  })
+  REDGE_LICENSE_DURATION_SECONDS?: string;
+  /** Optional comma-separated user ids: limits REDGE_LICENSE_DURATION_SECONDS to those accounts. */
+  @IsOptional() @IsString() REDGE_LICENSE_DURATION_USER_IDS?: string;
+  /**
    * Longest gap between two monitor scans (seconds; default 600, minimum 60,
    * 0 turns the monitor off). See gumlet-status-monitor.service.ts.
    */

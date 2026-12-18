@@ -14,6 +14,7 @@ import { RedgeWidevineService } from './redge-widevine.service';
 import { RedgeLicenseController } from './redge-license.controller';
 import { RedgeLicenseService } from './redge-license.service';
 import { RedgeManifestService } from './redge-manifest.service';
+import { RedgeUsageTelemetry } from './redge-usage-telemetry.service';
 
 @Module({
   imports: [DevicesModule],
@@ -24,6 +25,7 @@ import { RedgeManifestService } from './redge-manifest.service';
   providers: [
     PlaybackService,
     RedgeWidevineService,
+    RedgeUsageTelemetry,
     RedgeLicenseService,
     RedgeManifestService,
     ManifestService,
