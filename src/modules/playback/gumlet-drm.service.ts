@@ -4,6 +4,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 
 import { AppException } from '../../common/errors/app.exception';
 import { ErrorCode } from '../../common/errors/error-codes';
+import { assertGumletProcessingEnabled } from '../../config/gumlet-processing';
 import type { VideoConfig } from '../../config/configuration';
 import {
   normalizeProviderDurationSeconds,
@@ -513,6 +514,8 @@ export class GumletDrmService {
     resolutions?: string[];
     tag?: string[];
   }): Promise<{ assetId: string; status: string; playbackUrl: string | null }> {
+    // The only call that sends Gumlet new work. Every caller is stopped here.
+    assertGumletProcessingEnabled();
     if (!this.isAssetApiConfigured()) {
       throw new AppException(ErrorCode.VIDEO_UNAVAILABLE, {
         message: 'Gumlet asset API is not configured (GUMLET_API_KEY / GUMLET_WORKSPACE_ID)',

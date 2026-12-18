@@ -18,6 +18,9 @@ import { VideosService } from '../../src/modules/videos/videos.service';
 
 import { ADMIN, apiProcess, mobileWorker, STAFF, uploadedWorld, videoRow } from './support/pipeline-fakes';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 jest.mock('node:fs/promises', () => ({
   rm: jest.fn(async () => undefined),
   readdir: jest.fn(async () => []),

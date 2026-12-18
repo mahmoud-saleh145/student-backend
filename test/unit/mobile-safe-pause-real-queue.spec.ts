@@ -29,6 +29,9 @@ import { RedisService } from '../../src/redis/redis.service';
 
 import { FakeDb, FakeStorage, videoRow } from './support/pipeline-fakes';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * SAFE PAUSE ON REAL BULLMQ 5.81.3.
  *

@@ -77,10 +77,68 @@ describe('staff sections list: web and mobile status side by side', () => {
   it('a reused video carries its own mobileStatus too', async () => {
     const reused = video('v2', 'READY', 'QUEUED', { courseId: 'course_other', lessonId: 'les_other' });
     const { svc } = service([
-      lesson('les_here', { videoLinks: [{ lessonId: 'les_other', video: reused }] }),
+      // A lecture's videoLinks are its OWN rows: the link's lessonId is always
+      // this lecture. The reuse is visible only on the video's origin lessonId.
+      lesson('les_here', { videoLinks: [{ lessonId: 'les_here', video: reused }] }),
     ]);
     const [section] = await svc.listForCourse(COURSE);
     expect(section!.lessons[0]!.video).toMatchObject({ id: 'v2', status: 'READY', mobileStatus: 'QUEUED', reused: true });
+    expect(section!.lessons[0]).toMatchObject({ videoCount: 1, videoReused: true, videoSourceCourseId: 'course_other' });
+  });
+
+  it('a lecture whose own upload was deleted shows the reused video, not the tombstone', async () => {
+    // Production shape of 2026-12-17: the lecture still owns a soft-deleted
+    // upload (the query filters its link out) and reuses a live asset from a
+    // lecture in the same course.
+    const tombstone = video('v_deleted', 'ARCHIVED', 'NONE', { lessonId: 'les_here', deletedAt: new Date('2026-12-16T21:57:00Z') });
+    const reused = video('v_shared', 'READY', 'READY', { durationSeconds: 4407, courseId: COURSE, lessonId: 'les_source' });
+    const { svc } = service([
+      lesson('les_here', { video: tombstone, videoLinks: [{ lessonId: 'les_here', video: reused }] }),
+    ]);
+    const [section] = await svc.listForCourse(COURSE);
+    expect(section!.lessons[0]!.video).toMatchObject({
+      id: 'v_shared', status: 'READY', mobileStatus: 'READY', durationSeconds: 4407, reused: true,
+    });
+    expect(section!.lessons[0]).toMatchObject({ videoCount: 1, videoReused: true, videoSourceCourseId: COURSE });
+  });
+
+  it('a reused video whose origin lecture detached it (lessonId null) is still shown', async () => {
+    const orphaned = video('v_orphan', 'READY', 'READY', { courseId: COURSE, lessonId: null });
+    const { svc } = service([lesson('les_here', { videoLinks: [{ lessonId: 'les_here', video: orphaned }] })]);
+    const [section] = await svc.listForCourse(COURSE);
+    expect(section!.lessons[0]!.video).toMatchObject({ id: 'v_orphan', reused: true });
+  });
+
+  it('a directly uploaded video is still reported as owned, not reused', async () => {
+    const owned = video('v_own', 'READY', 'READY', { lessonId: 'les_owned' });
+    const { svc } = service([
+      lesson('les_owned', {
+        video: owned,
+        // The owning lecture also has its own link row to the same asset.
+        videoLinks: [{ lessonId: 'les_owned', video: { ...owned, courseId: COURSE } }],
+      }),
+    ]);
+    const [section] = await svc.listForCourse(COURSE);
+    expect(section!.lessons[0]!.video).toMatchObject({ id: 'v_own', reused: false });
+    expect(section!.lessons[0]).toMatchObject({ videoCount: 1, videoReused: false, videoSourceCourseId: null });
+  });
+
+  it('a lecture with no live video reports none', async () => {
+    const tombstone = video('v_deleted', 'ARCHIVED', 'NONE', { lessonId: 'les_here', deletedAt: new Date() });
+    const { svc } = service([lesson('les_here', { video: tombstone })]);
+    const [section] = await svc.listForCourse(COURSE);
+    expect(section!.lessons[0]).toMatchObject({ video: null, videoCount: 0, videoReused: false });
+  });
+
+  it('asks only for links to live videos, in a stable order', async () => {
+    const { svc, findMany } = service([]);
+    await svc.listForCourse(COURSE, { id: 'u_admin', role: 'ADMIN' as never });
+    const include = (findMany.mock.calls[0] as unknown as [{ include: { lessons: { include: Record<string, unknown> } } }])[0]
+      .include.lessons.include;
+    expect(include.videoLinks).toMatchObject({
+      where: { video: { deletedAt: null } },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
   });
 
   it('NONE stays NONE (never inferred from the web status)', async () => {

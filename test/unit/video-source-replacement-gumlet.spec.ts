@@ -1,5 +1,8 @@
 import { VideosService } from 'src/modules/videos/videos.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * Replacing the source file of a lecture's video.
  *

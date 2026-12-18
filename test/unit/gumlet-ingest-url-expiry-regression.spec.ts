@@ -3,6 +3,9 @@ import { Logger } from '@nestjs/common';
 
 import { GumletIngestService } from '../../src/modules/videos/gumlet-ingest.service';
 
+// Covers the Gumlet rollback mode; the default is in gumlet-processing-disabled.spec.ts.
+process.env.GUMLET_PROCESSING_ENABLED = 'true';
+
 /**
  * REGRESSION SUITE - the 2026-10-15 production failure.
  *

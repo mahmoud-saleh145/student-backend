@@ -10,7 +10,7 @@ import { PrismaService } from '../../database/prisma.service';
 import { deriveRedgeTrackKey } from '../../modules/playback/redge-keys';
 import { StorageService } from '../../modules/storage/storage.service';
 import { redgePrivateUploadFilter, redgePrivateUploadScope } from '../../modules/videos/redge-private-upload';
-import { redgeJobId, type RedgeJob } from '../../modules/videos/redge-upload-queue.service';
+import { redgeJobId, settleFailedRedgeUpload, type RedgeJob } from '../../modules/videos/redge-upload-queue.service';
 import { QUEUE_NAMES } from '../queue.constants';
 import { packageRedgeDash } from './redge-packaging';
 import { publishRedgeGeneration } from './redge-publication';
@@ -53,9 +53,12 @@ export class RedgeVideoProcessor extends WorkerHost {
       await publishVideoReadiness();
       return;
     }
-    const fail = () => this.prisma.redgeDashAsset.updateMany({
-      where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'FAILED' },
-    });
+    const fail = async () => {
+      await this.prisma.redgeDashAsset.updateMany({
+        where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'FAILED' },
+      });
+      await settleFailedRedgeUpload(this.prisma, asset.id);
+    };
     const sourceKey = asset.sourceKey;
     if (!sourceKey || asset.video.sourceKey !== sourceKey || asset.video.deletedAt || asset.video.status === VideoStatus.ARCHIVED) {
       await fail();
@@ -65,6 +68,10 @@ export class RedgeVideoProcessor extends WorkerHost {
     const cfg = this.config.getOrThrow<VideoConfig>('video');
     const packager = this.config.get<string>('REDGE_PACKAGER_PATH');
     const root = this.config.get<string>(`REDGE_KEY_ROOT_${asset.rootId.toUpperCase()}`) ?? '';
+    // A generation keeps the root it was created under. A worker missing that
+    // root must not claim it: retrying later on a correctly configured worker
+    // is safe, while failing it would strand an otherwise valid generation.
+    if (!root) throw new Error(`Redge key root "${asset.rootId}" is not configured on this worker`);
     const claimed = await this.prisma.redgeDashAsset.updateMany({
       where: { id: asset.id, retryNumber, status: { in: ['QUEUED', 'PROCESSING'] } }, data: { status: 'PROCESSING' },
     });
