@@ -69,6 +69,7 @@ import {
   sourceStateOf,
   uploadTranscodeJobIdFor,
 } from './pipeline-state';
+import { checkSourceVideo, sourceVideoProblemMessage, type SourceVideoVerdict } from './source-video-check';
 
 /**
  * How long one queue operation may take before it is treated as "Redis is not
@@ -133,6 +134,9 @@ export interface MobileEnqueueResult {
   /** False when the intent is recorded but Redis has not accepted the job yet. */
   enqueued: boolean;
 }
+
+/** The upload screen is waiting, so a slow store skips the source check instead of holding it up. */
+const SOURCE_CHECK_TIMEOUT_MS = 10_000;
 
 const ALLOWED_VIDEO_TYPES = new Set([
   'video/mp4',
@@ -710,6 +714,9 @@ export class VideosService {
       });
     }
 
+    // Only the call that accepts the upload looks inside the file.
+    if (video.status === VideoStatus.UPLOADING) await this.assertSourceHasVideo(videoId, video.sourceKey, size);
+
     // Record what is actually in the bucket before anything else, so the row
     // describes the stored file even if the queue write below fails.
     await this.prisma.video.update({
@@ -886,6 +893,43 @@ export class VideosService {
       ...(redgeStatus ? { redge: { status: redgeStatus } } : {}),
       ...(await this.workerStatus(video.drmProvider)),
     };
+  }
+
+  /**
+   * Refuses a file that certainly has no usable video, before anything is
+   * queued for it. The row stays UPLOADING, so the lecture takes a new file as
+   * after any refused upload. A check that cannot be completed never blocks an
+   * upload: the worker then finds out, as it did before this existed.
+   */
+  private async assertSourceHasVideo(videoId: string, sourceKey: string, size: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    let found: SourceVideoVerdict;
+    try {
+      found = await Promise.race([
+        checkSourceVideo(
+          async (start, end) => (await this.storage.getObjectRange('uploads', sourceKey, `bytes=${start}-${end}`)).body,
+          size,
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timed out')), SOURCE_CHECK_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (error) {
+      this.logger.warn(`video ${videoId}: source check skipped: ${(error as Error).message}`);
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (found.verdict === 'unknown') this.logger.log(`video ${videoId}: source check inconclusive (${found.why})`);
+    if (found.verdict !== 'unusable') return;
+
+    const message = sourceVideoProblemMessage(found);
+    this.logger.warn(`video ${videoId}: refused, ${found.problem} (video ${found.videoSeconds ?? '-'}s, audio ${found.audioSeconds ?? '-'}s)`);
+    await this.prisma.video.updateMany({
+      where: { id: videoId, sourceKey, status: VideoStatus.UPLOADING },
+      data: { processingError: message },
+    });
+    throw new AppException(ErrorCode.VIDEO_FILE_UNUSABLE, { message });
   }
 
   /**

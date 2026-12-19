@@ -846,7 +846,10 @@ Idempotent: a repeated call returns the same job ids and starts nothing.
 
 Errors: `400 UPLOAD_FAILED` (object missing, or its length differs from
 `sizeBytes`) means the file must be sent again. `503 STORAGE_UNAVAILABLE` means
-storage could not be asked - **do not re-upload**, call `complete` again.
+storage could not be asked - **do not re-upload**, call `complete` again. `422 VIDEO_FILE_UNUSABLE`
+means the file arrived whole but has no usable video (sound only, almost no
+picture, or cut before its index): show `message` as is, and have a **new** file
+exported, because sending the same one again gives the same answer.
 
 ### `GET /videos/:videoId/status`
 
